@@ -1,0 +1,12 @@
+[package]
+name = "terse-store"
+description = "Terse local-first SQLite storage: WAL, foreign keys, migrations, core tables, FTS search"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+terse-editor = { workspace = true }
+rusqlite = { workspace = true }

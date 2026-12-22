@@ -1,0 +1,63 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/terse-editor",
+    "crates/terse-store",
+    "crates/terse-render",
+    "crates/terse-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/ming2k/terse"
+rust-version = "1.85"
+
+# Optics graphics stack — official Rust bindings. Canonical and production
+# builds statically link the Optics archives by default via the `static` Cargo
+# feature so shipped binaries carry no runtime dependency on a pre-1.0 Optics
+# SONAME (`scripts/check-optics-link.sh --expect static`). System libraries
+# (libc, Vulkan loader, Wayland client, font stack) stay dynamically linked in
+# all modes.
+#
+# A linked development worktree copies `.cargo/optics-local.toml` to
+# `.cargo/config.toml`. That file patches every Optics crate to the sibling
+# `../optics/crates/*` checkout, points the `-sys` build scripts at
+# `OPTICS_SOURCE_DIR` / `OPTICS_BUILD_DIR`, and sets `[env] OPTICS_DYNAMIC = "1"`
+# for fast shared-library iteration without version skew between Rust bindings
+# and native C libraries. `.githooks/pre-commit` keeps the locally patched
+# `Cargo.lock` out of commits; the primary `main` worktree owns the canonical
+# lockfile. See `docs/dev/local-worktree.md`.
+[workspace.dependencies]
+optics-app = { git = "https://github.com/ming2k/optics", tag = "v0.0.108", features = ["static"] }
+optics-window = { git = "https://github.com/ming2k/optics", tag = "v0.0.108", features = ["static"] }
+optics-ui = { git = "https://github.com/ming2k/optics", tag = "v0.0.108", features = ["static"] }
+optics-gfx = { git = "https://github.com/ming2k/optics", tag = "v0.0.108", features = ["static"] }
+optics-text = { git = "https://github.com/ming2k/optics", tag = "v0.0.108", features = ["static"] }
+
+terse-editor = { path = "crates/terse-editor" }
+terse-store = { path = "crates/terse-store" }
+terse-render = { path = "crates/terse-render" }
+
+# Shared build-script plumbing (Meson-tree discovery, pkg-config probing,
+# shared-or-static selection and rpath relay) for the `-sys` crates behind the
+# Optics wrappers. Used by `terse-app` / `terse-render` build scripts.
+optics-build = { git = "https://github.com/ming2k/optics", tag = "v0.0.108" }
+
+rusqlite = { version = "0.31", features = ["bundled"] }
+log = "0.4"
+env_logger = "0.11"
+directories = "5"
+# Cross-platform advisory file locking (single-instance guard over the
+# workspace). Same choice wisp made for its store lock.
+fs2 = "0.4"
+unicode-segmentation = "1"
+
+# Release profile: small, fast-starting binary (mirrors wisp's choices).
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+debug = "line-tables-only"
+panic = "abort"

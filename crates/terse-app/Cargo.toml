@@ -1,0 +1,28 @@
+[package]
+name = "terse-app"
+description = "Terse desktop client: optics-app shell, navigation, editor canvas, capture, inbox, library, today"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "terse"
+path = "src/main.rs"
+
+[dependencies]
+terse-editor = { workspace = true }
+terse-store = { workspace = true }
+terse-render = { workspace = true }
+optics-app = { workspace = true }
+optics-window = { workspace = true }
+optics-ui = { workspace = true }
+optics-gfx = { workspace = true }
+log = { workspace = true }
+env_logger = { workspace = true }
+directories = { workspace = true }
+fs2 = { workspace = true }
+
+[build-dependencies]
+optics-build = { workspace = true }

@@ -1,0 +1,15 @@
+[package]
+name = "terse-render"
+description = "Terse rendering layer over optics-gfx / optics-text: theme, color, text engine, line layout"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+optics-gfx = { workspace = true }
+optics-text = { workspace = true }
+
+[build-dependencies]
+optics-build = { workspace = true }

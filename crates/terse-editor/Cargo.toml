@@ -1,0 +1,11 @@
+[package]
+name = "terse-editor"
+description = "Terse headless editor engine: structured document model, transactions, history, input rules, markdown IO"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+unicode-segmentation = { workspace = true }

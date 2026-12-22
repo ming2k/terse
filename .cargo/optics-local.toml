@@ -1,0 +1,50 @@
+# Local-only Optics source patches and dynamic-linking override for
+# cross-repository development.
+#
+# Enable this file only in a linked Terse `local` worktree:
+#   python3 -B scripts/dev.py setup
+#   # or manually:
+#   cp .cargo/optics-local.toml .cargo/config.toml
+#   git config extensions.worktreeConfig true
+#   git config --worktree core.hooksPath .githooks
+#
+# This file patches every Optics crate to the sibling `../optics/crates/*`
+# checkout so Rust bindings, `-sys` crates, C headers, and shared libraries
+# always resolve from the same local commit — even when `../optics` is ahead of
+# the Git tag pinned in `Cargo.toml`. Cargo rewrites `Cargo.lock` locally under
+# a `[patch]`; `.githooks/pre-commit` refuses staged lockfile or release
+# commits while this patch is active, leaving the canonical `Cargo.lock` to the
+# primary `main` worktree (`../terse/`).
+#
+# The paths are relative to the workspace root (the directory containing
+# `.cargo/`). Keep the sibling layout:
+#
+#   projects/
+#   ├── terse/        ← primary main worktree (canonical)
+#   ├── terse-local/  ← this linked local worktree
+#   └── optics/       ← source checkout with build/meson-uninstalled
+#
+# Add local build/toolchain overrides (`build.rustc-wrapper`, target linker)
+# alongside these settings if your environment uses them; they are not part of
+# the Optics discovery contract.
+[patch."https://github.com/ming2k/optics"]
+optics-app = { path = "../optics/crates/optics-app" }
+optics-app-sys = { path = "../optics/crates/optics-app-sys" }
+optics-build = { path = "../optics/crates/optics-build" }
+optics-gfx = { path = "../optics/crates/optics-gfx" }
+optics-gfx-sys = { path = "../optics/crates/optics-gfx-sys" }
+optics-text = { path = "../optics/crates/optics-text" }
+optics-text-sys = { path = "../optics/crates/optics-text-sys" }
+optics-ui = { path = "../optics/crates/optics-ui" }
+optics-ui-sys = { path = "../optics/crates/optics-ui-sys" }
+optics-window = { path = "../optics/crates/optics-window" }
+optics-window-sys = { path = "../optics/crates/optics-window-sys" }
+
+[env]
+OPTICS_SOURCE_DIR = { value = "../optics", relative = true }
+OPTICS_BUILD_DIR = { value = "../optics/build", relative = true }
+# Override the workspace's default `static` Optics feature during local
+# iteration so C and shader changes in `../optics/build` take effect via rpath
+# without relinking Rust. Pass `OPTICS_DYNAMIC=0` in the shell to verify the
+# production static link on demand (`scripts/check-optics-link.sh --expect static`).
+OPTICS_DYNAMIC = "1"
