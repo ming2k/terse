@@ -34,5 +34,7 @@ fit together, see [System Architecture](../explanation/architecture.md).
 | [0024](0024-marker-slots-and-reveal-invariant-geometry.md) | Marker Slots: a revealed marker occupies the slot its ornament occupied | Accepted |
 | [0025](0025-demand-driven-frame-pacing-and-opaque-wayland-surface.md) | Demand-Driven Frame Pacing, Opaque Wayland Surface, and Quiescent Compositor Load | Accepted (Amended by [0026](0026-repaint-is-derived-not-declared.md)) |
 | [0026](0026-repaint-is-derived-not-declared.md) | Repaint is Derived, Not Declared: a canvas signature replaces the dirty flag | Accepted |
-| [0027](0027-synchronize-with-optics-v0-0-91-per-context-icons-and-rrect.md) | Synchronize with Optics v0.0.91: per-context icons, per-corner radii, and the rpath relay | Accepted |
+| [0027](0027-synchronize-with-optics-v0-0-91-per-context-icons-and-rrect.md) | Synchronize with Optics v0.0.91: per-context icons, per-corner radii, and the rpath relay | Accepted (Amended by [0029](0029-synchronize-with-optics-v0-0-99-runtime-devtools.md)) |
 | [0028](0028-incremental-block-relayout.md) | Layout keyed on each block's own inputs: a keystroke re-wraps one block, not the document | Accepted |
+| [0029](0029-synchronize-with-optics-v0-0-99-runtime-devtools.md) | Synchronize with Optics v0.0.99: runtime DevTools replace the developer inspector | Accepted |
+| [0030](0030-persistence-hardening.md) | Persistence hardening: honest failure taxonomy, derived titles, segmented search | Accepted |

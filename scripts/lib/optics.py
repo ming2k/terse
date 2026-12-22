@@ -114,22 +114,41 @@ def local_checkout():
     return local
 
 
+def _all_local(packages, local, expected):
+    if sorted(p["name"] for p in packages) != expected:
+        return False
+    return all(
+        not p["source"]
+        and Path(p["manifest_path"]).resolve()
+        == local / "crates" / p["name"] / "Cargo.toml"
+        for p in packages
+    )
+
+
 def resolve_optics(local, *, refresh=False):
     # Check what Cargo actually resolved, including inherited config and unused patches.
     pins = bindings()
     expected = expected_crates()
-    if local and refresh:
-        # When the sibling Optics checkout is ahead of the tag locked in
-        # Cargo.lock (different pre-1.0 version), `cargo metadata` alone keeps
-        # the locked git version and ignores `[patch]`. Refresh the Optics
-        # entries in the worktree-local Cargo.lock explicitly.
-        update_args = [arg for name in expected for arg in ("-p", name)]
-        run("cargo", "update", *update_args)
     flags = [] if local and refresh else ["--locked"]
     graph = json.loads(
         run("cargo", "metadata", "--format-version=1", *flags, capture=True)
     )
     packages = [p for p in graph["packages"] if p["name"].startswith("optics-")]
+    if local and refresh and not _all_local(packages, local, expected):
+        # When the sibling Optics checkout is ahead of the tag locked in
+        # Cargo.lock (different pre-1.0 version), `cargo metadata` alone keeps
+        # the locked git version and ignores `[patch]`. Refresh the Optics
+        # entries in the worktree-local Cargo.lock explicitly; prefer offline
+        # first so repeated/air-gapped setups avoid unnecessary network traffic.
+        update_args = [arg for name in expected for arg in ("-p", name)]
+        try:
+            run("cargo", "update", "--offline", *update_args)
+        except subprocess.CalledProcessError:
+            run("cargo", "update", *update_args)
+        graph = json.loads(
+            run("cargo", "metadata", "--format-version=1", capture=True)
+        )
+        packages = [p for p in graph["packages"] if p["name"].startswith("optics-")]
     if not pins or sorted(p["name"] for p in packages) != expected:
         raise ValueError(
             "missing or duplicate Optics bindings in the Cargo dependency graph"
