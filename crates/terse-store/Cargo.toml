@@ -10,3 +10,12 @@ rust-version.workspace = true
 [dependencies]
 terse-editor = { workspace = true }
 rusqlite = { workspace = true }
+fs2.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+
+[features]
+test-support = []
+
+[dev-dependencies]
+terse-store = { path = ".", features = ["test-support"] }

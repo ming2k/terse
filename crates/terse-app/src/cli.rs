@@ -20,6 +20,11 @@ USAGE:
     terse                           Run the app with the default workspace
                                       (~/.local/share/terse/workspace.sqlite).
     terse --db PATH                 Run against a specific SQLite workspace.
+    terse --create NEW_FILE         Initialize a new empty workspace without a window.
+    terse --verify PATH             Verify a current workspace without editing it.
+    terse --verify-strict PATH      Also fail on unresolved attachment references.
+    terse --backup PATH NEW_FILE    Create a verified, standalone snapshot.
+    terse --restore PATH NEW_FILE   Restore a snapshot to a new workspace file.
     terse --version, -V             Print the version and exit.
     terse --help, -h                Show this message.
 
@@ -31,40 +36,59 @@ ENV:
 #[derive(Debug, Clone)]
 pub enum Command {
     /// Run the windowed app against `PATH` (default workspace when `None`).
-    Run { db: Option<std::path::PathBuf> },
+    Run {
+        db: Option<std::path::PathBuf>,
+    },
+    Create(std::path::PathBuf),
+    Verify {
+        path: std::path::PathBuf,
+        strict: bool,
+    },
+    Copy {
+        source: std::path::PathBuf,
+        destination: std::path::PathBuf,
+    },
 }
 
 /// Parse `std::env::args`. On a usage error, prints the message + [`USAGE`]
 /// to stderr and exits with code 2. On `--help`/`-h`, prints to stdout and
 /// exits 0 — so the returned [`Command`] never includes a "Help" variant.
 pub fn parse() -> Command {
-    let mut args = std::env::args().skip(1);
-    let mut db: Option<std::path::PathBuf> = None;
-    let mut saw_action = false;
-    while let Some(arg) = args.next() {
-        if saw_action {
-            usage_error(&format!("unexpected extra argument {arg:?}"));
+    let mut args = std::env::args_os().skip(1);
+    let Some(action) = args.next() else {
+        return Command::Run { db: None };
+    };
+    let mut path = || {
+        args.next()
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| usage_error("missing path"))
+            .into()
+    };
+    let command = match action.to_str() {
+        Some("--help" | "-h") => {
+            print!("{USAGE}");
+            std::process::exit(0);
         }
-        match arg.as_str() {
-            "--help" | "-h" => {
-                print!("{USAGE}");
-                std::process::exit(0);
-            }
-            "--version" | "-V" => {
-                println!("terse {}", env!("CARGO_PKG_VERSION"));
-                std::process::exit(0);
-            }
-            "--db" => {
-                let Some(value) = args.next() else {
-                    usage_error("--db needs a path");
-                };
-                db = Some(value.into());
-            }
-            other => usage_error(&format!("unknown argument {other:?}")),
+        Some("--version" | "-V") => {
+            println!("terse {}", env!("CARGO_PKG_VERSION"));
+            std::process::exit(0);
         }
-        saw_action = true;
+        Some("--db") => Command::Run { db: Some(path()) },
+        Some("--create") => Command::Create(path()),
+        Some(mode @ ("--verify" | "--verify-strict")) => Command::Verify {
+            path: path(),
+            strict: mode == "--verify-strict",
+        },
+        Some("--backup" | "--restore") => Command::Copy {
+            source: path(),
+            destination: path(),
+        },
+        _ => usage_error(&format!("unknown argument {action:?}")),
+    };
+    if let Some(extra) = args.next() {
+        usage_error(&format!("unexpected extra argument {extra:?}"));
     }
-    Command::Run { db }
+    command
 }
 
 /// Print `msg` + [`USAGE`] to stderr and exit with code 2.
@@ -82,7 +106,18 @@ mod tests {
     fn usage_mentions_every_flag() {
         // Guards against the help text drifting from the parser: every
         // flag the parser accepts must appear in USAGE.
-        for flag in ["--db", "--help", "--version", "-h", "-V"] {
+        for flag in [
+            "--db",
+            "--create",
+            "--verify",
+            "--verify-strict",
+            "--backup",
+            "--restore",
+            "--help",
+            "--version",
+            "-h",
+            "-V",
+        ] {
             assert!(
                 USAGE.contains(flag),
                 "USAGE is missing {flag} (single source of truth)"

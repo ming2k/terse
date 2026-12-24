@@ -1,22 +1,28 @@
-//! Markdown import / export (ADR-0022).
+//! Plain Markdown source and the separate Terse annotated interchange format.
 //!
-//! Because a block is exactly its own Markdown source, the exchange format and
-//! the internal representation are the *same bytes*. That collapses both
-//! directions to a line-oriented operation:
-//!
-//! - [`parse`] splits the source into blocks, one per line, and reattaches the
-//!   stable ids carried by `<!-- id:bN -->` annotations. No inline parser, no
-//!   AST, no delimiter re-synthesis — the text a user typed survives verbatim.
-//! - [`render`] joins the blocks back and re-emits their id annotations.
-//!
-//! Line splitting is deliberately naive (one block per line, blank lines
-//! dropped) because that is the current block model's granularity: containers
-//! that span lines are a *container* concern (ADR-0022 rejected option 3), not
-//! a representation concern.
+//! Clipboard input and capture promotion use [`from_source`]. Only an explicit
+//! import of [`render`] output may interpret block annotations with [`parse`].
+//! The annotated importer historically skips blank lines. Database snapshots
+//! preserve exact block identities, boundaries and allocator state.
 
 use crate::model::{Block, BlockId, Doc, DocId};
 
-/// Parse Markdown into a fresh `Doc`.
+/// Preserve the complete source, including whitespace-only and trailing lines.
+/// A comment resembling an annotation is ordinary user content.
+pub fn from_source(id: DocId, src: &str) -> Doc {
+    let mut next = BlockId::FIRST;
+    let blocks = src
+        .split('\n')
+        .map(|line| {
+            let block = Block::new(next, line);
+            next = next.next();
+            block
+        })
+        .collect();
+    Doc::from_parts(id, blocks, 0, next)
+}
+
+/// Import annotated Markdown into a detached document.
 pub fn parse(id: DocId, src: &str) -> Doc {
     let mut next = BlockId::FIRST;
     let mut used: std::collections::HashSet<BlockId> = std::collections::HashSet::new();
@@ -97,8 +103,11 @@ pub fn parse_id_comment(s: &str) -> Option<u64> {
     let rest = s.strip_prefix("<!--")?.trim_start();
     let rest = rest.strip_prefix("id:")?;
     let rest = rest.strip_prefix('b')?;
-    let end = rest.find("-->")?;
-    rest[..end].trim().parse::<u64>().ok()
+    rest.trim_end()
+        .strip_suffix("-->")?
+        .trim()
+        .parse::<u64>()
+        .ok()
 }
 
 #[cfg(test)]
@@ -189,5 +198,6 @@ mod tests {
         assert_eq!(parse_id_comment("<!--id:b7-->"), Some(7));
         assert_eq!(parse_id_comment("<!-- id:o7 -->"), None);
         assert_eq!(parse_id_comment("not a comment"), None);
+        assert_eq!(parse_id_comment("<!-- id:b1 --> original text"), None);
     }
 }

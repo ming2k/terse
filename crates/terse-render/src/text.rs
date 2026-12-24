@@ -50,6 +50,76 @@ impl TextEngine {
         crate::layout::wrap_paragraph(&self.text, s, style, max_width)
     }
 
+    /// Optics maps every interior byte of a ligature to its trailing
+    /// edge. Divide that advance among the cluster's graphemes so the
+    /// insertion point between the letters of e.g. "fi" remains reachable.
+    pub fn caret_x(&self, s: &str, at: usize, st: &Style) -> f32 {
+        use unicode_segmentation::UnicodeSegmentation;
+        let x = self.text.x_for_byte(s, at, st);
+        let mut following = 0;
+        for (i, g) in s[at..].grapheme_indices(true) {
+            if self.text.x_for_byte(s, at + i + g.len(), st) != x {
+                break;
+            }
+            following += 1;
+        }
+        if following == 0 {
+            return x;
+        }
+        for (j, (i, _)) in s[..at].grapheme_indices(true).rev().enumerate() {
+            let left = self.text.x_for_byte(s, i, st);
+            if left != x {
+                return left + (x - left) * (j + 1) as f32 / (j + 1 + following) as f32;
+            }
+        }
+        x
+    }
+
+    /// Refine the native cluster hit with adjacent grapheme stops.
+    pub fn caret_byte(&self, s: &str, x: f32, st: &Style) -> usize {
+        use unicode_segmentation::UnicodeSegmentation;
+        let hit = self.text.byte_for_x(s, x, st).min(s.len());
+        let mut best = hit;
+        let mut distance = (self.caret_x(s, hit, st) - x).abs();
+        for at in s[..hit]
+            .grapheme_indices(true)
+            .rev()
+            .take(3)
+            .map(|(i, _)| i)
+            .chain(
+                s[hit..]
+                    .grapheme_indices(true)
+                    .take(3)
+                    .map(|(i, g)| hit + i + g.len()),
+            )
+        {
+            let d = (self.caret_x(s, at, st) - x).abs();
+            if d < distance {
+                best = at;
+                distance = d;
+            }
+        }
+        best
+    }
+
+    /// Preserve separate visual ranges in bidirectional text. For a partial
+    /// ligature the shaper selects the whole cluster or nothing, so refine
+    /// the two edges using the same stops as keyboard and pointer movement.
+    pub fn selection_ranges(&self, s: &str, lo: usize, hi: usize, st: &Style) -> Vec<XRange> {
+        let ranges = self.text.selection_rects(s, lo, hi, st);
+        if ranges.len() <= 1 && lo < hi {
+            let a = self.caret_x(s, lo, st);
+            let b = self.caret_x(s, hi, st);
+            if a != self.text.x_for_byte(s, lo, st) || b != self.text.x_for_byte(s, hi, st) {
+                return vec![XRange {
+                    x0: a.min(b),
+                    x1: a.max(b),
+                }];
+            }
+        }
+        ranges
+    }
+
     /// Bracket a frame's text recording calls in an `optics-text` atlas upload
     /// batch (Optics ADR-0193), coalescing per-run glyph rasterisations into a
     /// single per-page GPU region upload when the outermost batch ends.
@@ -112,6 +182,20 @@ pub fn style_mono(size_px: f32, color: Rgba) -> Style {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ligature_selection_tracks_the_caret() {
+        let engine = TextEngine {
+            text: optics_text::Text::measure_only().unwrap(),
+        };
+        let st = style(17., Rgba::hex(0));
+        let middle = engine.caret_x("fi", 1, &st);
+        assert!(middle > 0. && middle < engine.caret_x("fi", 2, &st));
+        assert_eq!(engine.caret_byte("fi", middle, &st), 1);
+        let right = engine.selection_ranges("fi", 1, 2, &st);
+        assert_eq!(right.len(), 1);
+        assert!((right[0].x0 - middle).abs() < 0.1);
+    }
 
     #[test]
     fn batch_supports_nesting_on_measure_only_context() {

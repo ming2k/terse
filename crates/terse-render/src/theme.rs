@@ -1,7 +1,7 @@
 //! Visual theme: the multi-tier surface & ink tokens Terse paints with.
 //!
 //! Two calm, layered studio presets (light and dark) with clear depth
-//! separation between the activity rail, sidebar panel, writing canvas,
+//! separation between sidebar panel, writing canvas,
 //! elevated cards, and sunken input wells.
 
 use crate::color::Rgba;
@@ -19,17 +19,13 @@ pub struct Theme {
     pub muted: Rgba,
     /// Primary interactive accent (links, caret, primary actions, active markers).
     pub accent: Rgba,
-    /// Soft translucent accent fill for active rows / pills.
-    pub accent_soft: Rgba,
     /// Selection highlight (semi-transparent over background).
     pub selection: Rgba,
     /// Code-block / inline-code background.
     pub code_bg: Rgba,
 
     // Multi-tier chrome surfaces:
-    /// Leftmost activity rail (deepest recessed surface).
-    pub rail: Rgba,
-    /// Secondary panel / page backdrop (notes list, Today/Inbox/Library backdrop).
+    /// Notes sidebar background.
     pub sidebar: Rgba,
     /// Bottom status bar fill.
     pub status_bar: Rgba,
@@ -50,43 +46,39 @@ impl Theme {
     pub const fn light() -> Self {
         Self {
             background: Rgba::hex(0xFFFFFF),
-            text: Rgba::hex(0x181A1F),
-            text_secondary: Rgba::hex(0x5A6270),
-            muted: Rgba::hex(0x8C93A1),
-            accent: Rgba::hex(0x2F6FED),
-            accent_soft: Rgba::hex(0x2F6FED).with_alpha(26),
-            selection: Rgba::hex(0x2F6FED).with_alpha(64),
-            code_bg: Rgba::hex(0xF3F4F7),
-            rail: Rgba::hex(0xECEEF2),
-            sidebar: Rgba::hex(0xF5F6F8),
-            status_bar: Rgba::hex(0xF5F6F8),
-            border: Rgba::hex(0x181A1F).with_alpha(24),
+            text: Rgba::hex(0x252621),
+            text_secondary: Rgba::hex(0x565952),
+            muted: Rgba::hex(0x6C7068),
+            accent: Rgba::hex(0x236B60),
+            selection: Rgba::hex(0x236B60).with_alpha(64),
+            code_bg: Rgba::hex(0xF3F3EF),
+            sidebar: Rgba::hex(0xF7F7F4),
+            status_bar: Rgba::hex(0xFFFFFF),
+            border: Rgba::hex(0x252621).with_alpha(24),
             card: Rgba::hex(0xFFFFFF),
-            surface_sunken: Rgba::hex(0xECEEF2),
-            hover: Rgba::hex(0x181A1F).with_alpha(12),
-            active: Rgba::hex(0x2F6FED).with_alpha(24),
+            surface_sunken: Rgba::hex(0xEFEFEB),
+            hover: Rgba::hex(0x252621).with_alpha(12),
+            active: Rgba::hex(0x236B60).with_alpha(24),
         }
     }
 
     /// A layered, low-glare slate dark theme with distinct surface hierarchy.
     pub const fn dark() -> Self {
         Self {
-            background: Rgba::hex(0x1B1D23),
-            text: Rgba::hex(0xECEEF2),
-            text_secondary: Rgba::hex(0x9BA2B0),
-            muted: Rgba::hex(0x6C7382),
-            accent: Rgba::hex(0x5B9BFF),
-            accent_soft: Rgba::hex(0x5B9BFF).with_alpha(36),
-            selection: Rgba::hex(0x5B9BFF).with_alpha(78),
-            code_bg: Rgba::hex(0x23262F),
-            rail: Rgba::hex(0x111317),
-            sidebar: Rgba::hex(0x16181E),
-            status_bar: Rgba::hex(0x16181E),
+            background: Rgba::hex(0x202221),
+            text: Rgba::hex(0xEFEFEB),
+            text_secondary: Rgba::hex(0xBCC1BC),
+            muted: Rgba::hex(0x989F99),
+            accent: Rgba::hex(0x83CABE),
+            selection: Rgba::hex(0x83CABE).with_alpha(78),
+            code_bg: Rgba::hex(0x2B2E2C),
+            sidebar: Rgba::hex(0x1C1E1D),
+            status_bar: Rgba::hex(0x202221),
             border: Rgba::hex(0xFFFFFF).with_alpha(22),
-            card: Rgba::hex(0x22252E),
-            surface_sunken: Rgba::hex(0x13151A),
+            card: Rgba::hex(0x292C2A),
+            surface_sunken: Rgba::hex(0x171918),
             hover: Rgba::hex(0xFFFFFF).with_alpha(14),
-            active: Rgba::hex(0x5B9BFF).with_alpha(34),
+            active: Rgba::hex(0x83CABE).with_alpha(34),
         }
     }
 
@@ -95,21 +87,21 @@ impl Theme {
         self.background.is_dark()
     }
 
-    /// Caret stays vibrant accent blue across themes so the insertion point is
+    /// Caret stays vibrant jade across themes so the insertion point is
     /// always crisp and immediately legible.
     pub fn caret(self) -> Rgba {
-        Rgba::hex(0x3B82F6)
+        Rgba::hex(0x339687)
     }
 
     /// Semantic status tints for badges, indicators, and alerts.
     pub const fn success(self) -> Rgba {
-        Rgba::hex(0x10B981) // emerald green
+        Rgba::hex(0x398673) // emerald green
     }
     pub const fn warning(self) -> Rgba {
-        Rgba::hex(0xF59E0B) // amber
+        Rgba::hex(0xCB892B) // amber
     }
-    pub const fn danger(self) -> Rgba {
-        Rgba::hex(0xEF4444) // red
+    pub fn danger(self) -> Rgba {
+        Rgba::hex(if self.is_dark() { 0xFF938B } else { 0xB73934 }) // red
     }
     pub const fn info(self) -> Rgba {
         Rgba::hex(0x6366F1) // indigo
@@ -153,7 +145,6 @@ mod tests {
     #[test]
     fn surface_hierarchy_is_distinct() {
         for t in [Theme::light(), Theme::dark()] {
-            assert_ne!(t.rail, t.sidebar);
             assert_ne!(t.sidebar, t.background);
         }
     }

@@ -27,6 +27,10 @@ Skip `git worktree add` when `../terse-local` already exists. `scripts/dev.py se
 
 ## Daily Development
 
+When schema or historical SQL paths are staged, the hook checks the proposed
+index against HEAD. Unstaged changes cannot repair a broken staged fixture.
+See the [persistence checks](persistence-guardrails.md) for how to add a format.
+
 Run `python3 -B scripts/dev.py doctor` for read-only graph verification. After changing an Optics binding or updating `.cargo/optics-local.toml`, compare it with the ignored local config and rerun setup explicitly:
 
 ```bash
@@ -40,8 +44,9 @@ Build and test through [with-optics.sh](../../scripts/with-optics.sh) so the sib
 
 ```bash
 ./scripts/with-optics.sh cargo check --locked --workspace
-./scripts/with-optics.sh cargo test --locked --workspace
-./scripts/with-optics.sh cargo run --locked --bin terse -- --db /tmp/scratch.sqlite
+./scripts/with-optics.sh python3 -B scripts/check_persistence.py --full
+scratch=$(mktemp -d) &&
+  ./scripts/with-optics.sh cargo run --locked --bin terse -- --db "$scratch/workspace.sqlite"
 ```
 
 `dev.py doctor`, `with-optics.sh`, and `.githooks/pre-commit` enforce that only the `local` branch uses the Optics `[patch]` table. A local static check (`OPTICS_DYNAMIC=0 cargo build --locked --release --bin terse && scripts/check-optics-link.sh --expect static`) still uses patched sources; canonical release verification belongs in `main`.
@@ -56,7 +61,7 @@ Build and test through [with-optics.sh](../../scripts/with-optics.sh) so the sib
 ```bash
 python3 -B scripts/dev.py verify-graph
 ./scripts/with-optics.sh cargo check --locked --workspace
-./scripts/with-optics.sh cargo test --locked --workspace
+./scripts/with-optics.sh python3 -B scripts/check_persistence.py --full --base main
 ```
 
 ## Synchronize `local`

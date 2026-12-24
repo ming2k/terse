@@ -1,6 +1,6 @@
 //! Editor state: document + selection + primitive editing & navigation ops.
 //!
-//! Because a block is its Markdown source (ADR-0021, ADR-0022), every editing
+//! Because a block is its Markdown source, every editing
 //! primitive operates directly on UTF-8 byte offsets within `Block::text` and
 //! snaps to char / grapheme boundaries so slicing can never panic.
 
@@ -24,6 +24,24 @@ impl Position {
     }
 }
 
+/// A zero-based column in the original Markdown. Each extended grapheme
+/// cluster occupies one stop, including indentation and syntax characters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourceColumn(usize);
+
+impl SourceColumn {
+    pub fn at(line: &str, offset: usize) -> Self {
+        Self(line[..floor_boundary(line, offset)].graphemes(true).count())
+    }
+
+    /// Clamp only the destination. The original column survives short lines.
+    pub fn offset(self, line: &str) -> usize {
+        line.grapheme_indices(true)
+            .nth(self.0)
+            .map_or(line.len(), |(i, _)| i)
+    }
+}
+
 /// An anchor–focus selection. When `anchor == focus`, the selection is a
 /// collapsed caret.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -44,6 +62,19 @@ impl Selection {
     #[inline]
     pub fn is_caret(&self) -> bool {
         self.anchor == self.focus
+    }
+
+    /// Resolve document order once, then clip to each block in constant time.
+    pub fn coverage(self, doc: &Doc) -> impl Fn(usize, &crate::model::Block) -> Option<Selection> {
+        let (start, end) = self.ordered(doc);
+        let bounds = doc.index_of(start.block).zip(doc.index_of(end.block));
+        move |i, block| {
+            let (a, b) = bounds?;
+            (a <= i && i <= b).then(|| Selection {
+                anchor: Position::new(block.id, if i == a { start.offset } else { 0 }),
+                focus: Position::new(block.id, if i == b { end.offset } else { block.text.len() }),
+            })
+        }
     }
 
     /// Return `(start, end)` ordered in document order.
@@ -98,6 +129,10 @@ fn floor_boundary(text: &str, offset: usize) -> usize {
     let mut off = offset.min(text.len());
     while off > 0 && !text.is_char_boundary(off) {
         off -= 1;
+    }
+    let mut cursor = unicode_segmentation::GraphemeCursor::new(off, text.len(), true);
+    if cursor.is_boundary(text, 0) == Ok(false) {
+        return cursor.prev_boundary(text, 0).ok().flatten().unwrap_or(0);
     }
     off
 }
@@ -389,13 +424,19 @@ impl Editor {
         if up {
             if idx > 0 {
                 let target = &self.doc.blocks[idx - 1];
-                self.sel.focus = Position::new(target.id, floor_boundary(&target.text, p.offset));
+                self.sel.focus = Position::new(
+                    target.id,
+                    SourceColumn::at(&self.doc.blocks[idx].text, p.offset).offset(&target.text),
+                );
             } else {
                 self.sel.focus.offset = 0;
             }
         } else if idx + 1 < self.doc.blocks.len() {
             let target = &self.doc.blocks[idx + 1];
-            self.sel.focus = Position::new(target.id, floor_boundary(&target.text, p.offset));
+            self.sel.focus = Position::new(
+                target.id,
+                SourceColumn::at(&self.doc.blocks[idx].text, p.offset).offset(&target.text),
+            );
         } else {
             self.sel.focus.offset = self.doc.blocks[idx].text.len();
         }
@@ -584,6 +625,9 @@ impl Editor {
 
     /// Split the current block at the caret (Enter).
     pub fn split_block(&mut self) {
+        self.split_with_continuation(true);
+    }
+    pub(crate) fn split_with_continuation(&mut self, continue_markers: bool) {
         if !self.sel.is_caret() {
             self.delete_selection();
         }
@@ -634,7 +678,8 @@ impl Editor {
             let b = &mut self.doc.blocks[idx];
             if shape.indent > 0 {
                 let removed = shed_indent(b, 1);
-                self.sel = Selection::caret(Position::new(p.block, p.offset.saturating_sub(removed)));
+                self.sel =
+                    Selection::caret(Position::new(p.block, p.offset.saturating_sub(removed)));
             } else {
                 b.text.drain(shape.indent_range.start..shape.marker.end);
                 self.sel = Selection::caret(Position::new(p.block, 0));
@@ -649,7 +694,7 @@ impl Editor {
         self.doc.blocks[idx].text.truncate(cut);
 
         // Continue list / quote markers when splitting inside content.
-        let prefix = if cut >= shape.content.start {
+        let prefix = if continue_markers && cut >= shape.content.start {
             continuation_prefix(&text, &shape)
         } else {
             String::new()
@@ -657,7 +702,9 @@ impl Editor {
         let caret_off = prefix.len();
         let new_text = format!("{prefix}{tail_str}");
         let new_id = self.doc.reserve_id();
-        self.doc.blocks.insert(idx + 1, Block::new(new_id, new_text));
+        self.doc
+            .blocks
+            .insert(idx + 1, Block::new(new_id, new_text));
         self.sel = Selection::caret(Position::new(new_id, caret_off));
         self.doc.bump();
     }
@@ -756,6 +803,7 @@ impl Editor {
             SpanKind::Strike => ("~~", "~~"),
             SpanKind::Code => ("`", "`"),
             SpanKind::Link => ("[", "](url)"),
+            SpanKind::Image => ("![", "](url)"),
             SpanKind::Math => ("$", "$"),
         };
 
@@ -817,5 +865,23 @@ fn continuation_prefix(text: &str, shape: &crate::block::BlockShape) -> String {
         }
         BlockKind::Quote => format!("{indent}> "),
         _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod caret_tests {
+    use super::*;
+    #[test]
+    fn pointer_offsets_never_split_combining_or_joined_graphemes() {
+        for grapheme in ["e\u{301}", "👩‍💻", "🇨🇳"] {
+            let text = format!("a{grapheme}b");
+            for byte in 1..=grapheme.len() {
+                assert_eq!(floor_boundary(&text, byte), 1);
+            }
+            assert_eq!(
+                Editor::move_offset(&text, 1, Dir::Right),
+                1 + grapheme.len()
+            );
+        }
     }
 }

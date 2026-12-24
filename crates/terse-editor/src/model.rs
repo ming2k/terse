@@ -1,6 +1,6 @@
 //! The document tree: an ordered list of blocks keyed by stable id.
 //!
-//! A block is exactly its source (ADR-0022): `text` holds the complete
+//! A block is exactly its source: `text` holds the complete
 //! Markdown of that line — indentation, marker, content and any closing fence —
 //! and the structure ([`crate::block::BlockShape`]) is derived from it. Nothing
 //! structural is stored, so what the user sees is what the bytes say.
@@ -31,12 +31,45 @@ pub fn title_from_source(text: &str) -> String {
     // first non-blank line of that body, not the fence or the info string.
     let content = text.get(shape.content.clone()).unwrap_or("");
     let line = if shape.literal {
-        content.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("")
+        content
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("")
     } else {
         content.trim()
     };
-    let collapsed = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cleaned = if shape.literal {
+        std::borrow::Cow::Borrowed(line)
+    } else {
+        strip_image_destinations(line)
+    };
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     collapsed.chars().take(TITLE_MAX_CHARS).collect()
+}
+
+/// Replace inline `![alt](url)` atoms with their `alt` text so a note starting
+/// with a pasted image displays its caption (or falls back to empty) rather
+/// than a raw `blob://<sha256>` hash in the sidebar.
+fn strip_image_destinations(line: &str) -> std::borrow::Cow<'_, str> {
+    if !line.contains("![") {
+        return std::borrow::Cow::Borrowed(line);
+    }
+    let spans = crate::span::scan(line);
+    if !spans.iter().any(|s| s.kind == crate::span::SpanKind::Image) {
+        return std::borrow::Cow::Borrowed(line);
+    }
+    let mut out = String::with_capacity(line.len());
+    let mut cursor = 0usize;
+    for s in spans {
+        if s.kind == crate::span::SpanKind::Image {
+            out.push_str(&line[cursor..s.start]);
+            out.push_str(&line[s.inner]);
+            cursor = s.end;
+        }
+    }
+    out.push_str(&line[cursor..]);
+    std::borrow::Cow::Owned(out)
 }
 
 /// Opaque, stable identifier for a document block.
@@ -108,11 +141,11 @@ impl BlockKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct DocId(pub i64);
 
-/// One block in the document: a stable id and its complete Markdown source
-/// (ADR-0022). Structure — kind, indentation, marker, fences, language — is
+/// One block in the document: a stable id and its complete Markdown source.
+/// Structure — kind, indentation, marker, fences, language — is
 /// derived on demand by [`Block::shape`]; nothing about it is stored, so it can
 /// never drift from the bytes the user edits.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Block {
     pub id: BlockId,
     pub text: String,
@@ -135,7 +168,7 @@ impl Block {
         self.text = text;
     }
 
-    /// The block's derived structure (ADR-0022 `[INV-BLOCK-02]`).
+    /// The block's derived structure (`[INV-BLOCK-02]`).
     pub fn shape(&self) -> BlockShape {
         shape(&self.text)
     }
@@ -150,7 +183,7 @@ impl Block {
         self.kind().is_text_bearing()
     }
 
-    /// The inline spans of the block's *content* (ADR-0021), in **source**
+    /// The inline spans of the block's *content*, in **source**
     /// coordinates. Block parsing precedes inline scanning
     /// (`[INV-BLOCK-04]`), so the scan runs over `shape().content` and the
     /// ranges are shifted back — never across the marker — and a fenced
@@ -167,7 +200,7 @@ impl Block {
     }
 
     /// The ranges the renderer treats as *scaffolding*: the block's indentation
-    /// and marker (ADR-0022). Combine with the delimiters of
+    /// and marker. Combine with the delimiters of
     /// [`Self::spans`] for the complete set; both are byte ranges in the
     /// block's own source, so a single mechanism covers both tiers.
     pub fn scaffold_ranges(&self) -> Vec<std::ops::Range<usize>> {
@@ -199,14 +232,20 @@ impl Block {
 ///
 /// A `Doc` holds **no derived state**. There is no `title` field: a title is a
 /// projection of the source text ([`Doc::title`]), computed on demand exactly
-/// like a block's [`crate::Block::kind`] (ADR-0022 / ADR-0030). Storing a title
+/// like a block's [`crate::Block::kind`] (ADR-0004). Storing a title
 /// would create a second source of truth that drifts the moment the first
 /// block is edited, deleted or reformatted.
 #[derive(Debug, Clone)]
 pub struct Doc {
     pub id: DocId,
     pub blocks: Vec<Block>,
+    /// In-memory edit sequence for history and render caches.
     pub revision: Revision,
+    /// Last acknowledged document version. Editing never advances this value.
+    pub base_version: u64,
+    /// Opaque binding to the session and document that supplied the source.
+    /// A detached import must be adopted explicitly before it can be saved.
+    origin: Option<([u8; 16], DocId)>,
     /// Next block id to hand out. Bumped on every allocation.
     next_block_id: BlockId,
 }
@@ -219,6 +258,8 @@ impl Doc {
             id,
             blocks: Vec::new(),
             revision: 0,
+            base_version: 0,
+            origin: None,
             next_block_id: BlockId::FIRST,
         };
         doc.alloc();
@@ -238,8 +279,44 @@ impl Doc {
             id,
             blocks,
             revision,
+            base_version: 0,
+            origin: None,
             next_block_id,
         }
+    }
+
+    /// Attach a snapshot to its originating session. Cloning the document
+    /// (including undo history) preserves this binding.
+    pub fn from_loaded(
+        id: DocId,
+        blocks: Vec<Block>,
+        version: u64,
+        next_block_id: BlockId,
+        session_id: [u8; 16],
+    ) -> Self {
+        let mut doc = Self::from_parts(id, blocks, 0, next_block_id);
+        doc.base_version = version;
+        doc.origin = Some((session_id, id));
+        doc
+    }
+
+    pub fn belongs_to(&self, session_id: [u8; 16]) -> bool {
+        self.origin == Some((session_id, self.id))
+    }
+
+    /// Document numbers can repeat across workspaces and backup copies.
+    pub(crate) fn same_origin(&self, other: &Self) -> bool {
+        self.id == other.id && self.origin == other.origin
+    }
+
+    /// A delayed or repeated acknowledgement cannot rewind the base.
+    pub fn mark_persisted(&mut self, version: u64) {
+        self.base_version = self.base_version.max(version);
+    }
+
+    /// Undo restores content but must never recycle an allocated block id.
+    pub(crate) fn retain_block_ids(&mut self, next: BlockId) {
+        self.next_block_id = self.next_block_id.max(next);
     }
 
     /// The document's display title, derived from its source.
@@ -279,7 +356,7 @@ impl Doc {
     }
 
     /// Allocate an empty block with a fresh id, appending it to the block
-    /// list, and return the new id. Content is source (ADR-0022), so an empty
+    /// list, and return the new id. Content is source, so an empty
     /// parse means an empty paragraph.
     pub fn alloc(&mut self) -> BlockId {
         let id = self.reserve_id();
@@ -457,11 +534,10 @@ mod tests {
         assert_eq!(d.body_text(), "hello\nworld");
     }
 
-    // -- derived title (ADR-0030) --------------------------------------------
+    // -- derived title (ADR-0004) --------------------------------------------
 
-    /// The title must read the *content* of the source, never the marker: this
-    /// is the bug ADR-0022's block-tier fold introduced if the derivation keeps
-    /// using `text` verbatim.
+    /// The title must read the *content* of the source, never the marker:
+    /// reading `text` verbatim would leak block markers into the title.
     #[test]
     fn title_strips_the_block_marker() {
         for (src, want) in [
@@ -535,5 +611,15 @@ mod tests {
         d.push(Block::new(next, "second"));
         d.remove_id(d.blocks[0].id);
         assert_eq!(d.title(), "second");
+    }
+
+    #[test]
+    fn title_strips_inline_image_destinations() {
+        let hash = "a".repeat(64);
+        assert_eq!(
+            title_from_source(&format!("![Architecture Diagram](blob://{hash})")),
+            "Architecture Diagram"
+        );
+        assert_eq!(title_from_source(&format!("![](blob://{hash})")), "");
     }
 }

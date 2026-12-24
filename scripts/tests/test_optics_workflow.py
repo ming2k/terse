@@ -14,7 +14,7 @@ from unittest.mock import patch
 from lib import optics
 
 SCRIPTS = Path(__file__).resolve().parents[1]
-TAG = "v0.0.108"
+TAG = "v0.0.122"
 REV = "a" * 40
 SOURCE = f"git+{optics.OPTICS}?tag={TAG}#{REV}"
 DIRECT_CRATES = (

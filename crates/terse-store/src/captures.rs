@@ -35,6 +35,7 @@ pub(crate) fn add(conn: &Connection, content: &str, intent: CaptureIntent) -> Re
         "INSERT INTO captures_fts (rowid, content) VALUES (?1, ?2)",
         params![id, IndexText::new(content).as_str()],
     )?;
+    crate::blobs::sync_capture_refs(&tx, content)?;
     tx.commit()?;
     Ok(id)
 }
@@ -67,12 +68,25 @@ pub(crate) fn list(conn: &Connection) -> Result<Vec<CaptureRow>> {
 /// index adjusted in one transaction so the two cannot disagree.
 pub(crate) fn set_status(conn: &Connection, id: i64, status: CaptureStatus) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
+    if matches!(status, CaptureStatus::Converted | CaptureStatus::Unknown(_)) {
+        return Err(StoreError::Conflict("invalid capture status transition"));
+    }
     let changed = tx.execute(
-        "UPDATE captures SET status = ?1 WHERE id = ?2",
+        "UPDATE captures SET status = ?1 WHERE id = ?2
+         AND status IN ('inbox','archived','linked') AND converted_document_id IS NULL",
         params![codes::capture_status(&status), id],
     )?;
     if changed == 0 {
-        return Err(StoreError::NotFound);
+        return if tx
+            .prepare("SELECT 1 FROM captures WHERE id = ?1")?
+            .exists([id])?
+        {
+            Err(StoreError::Conflict(
+                "cannot change this capture's lifecycle",
+            ))
+        } else {
+            Err(StoreError::NotFound)
+        };
     }
     sync_index(&tx, id, status)?;
     tx.commit()?;
@@ -85,47 +99,51 @@ pub(crate) fn set_status(conn: &Connection, id: i64, status: CaptureStatus) -> R
 /// capture index removal — is one transaction, so a failure mid-way strands
 /// nothing and a success never duplicates the text in search.
 pub(crate) fn promote(conn: &Connection, capture_id: i64) -> Result<DocId> {
-    let content: String = conn
+    let tx = conn.unchecked_transaction()?;
+    let (content, status, previous): (String, String, Option<i64>) = tx
         .query_row(
-            "SELECT content FROM captures WHERE id = ?1",
-            params![capture_id],
-            |r| r.get(0),
+            "SELECT content, status, converted_document_id FROM captures WHERE id = ?1",
+            [capture_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?
         .ok_or(StoreError::NotFound)?;
+    if let Some(id) = previous {
+        // The document may have been purged. Never recreate it on replay.
+        if !tx
+            .prepare("SELECT 1 FROM documents WHERE id = ?1")?
+            .exists([id])?
+        {
+            return Err(StoreError::Conflict("the promoted note has been deleted"));
+        }
+        return Ok(DocId(id));
+    }
+    if status != "inbox" {
+        return Err(StoreError::Conflict(
+            "only an inbox capture can be promoted",
+        ));
+    }
 
-    // Parse as Markdown so structure the user pasted survives the promotion.
-    let parsed = markdown::parse(DocId(0), &content);
-
-    let tx = conn.unchecked_transaction()?;
     tx.execute(
         "INSERT INTO documents (title, status, revision) VALUES ('', 'active', 1)",
         [],
     )?;
     let doc_id = DocId(tx.last_insert_rowid());
 
-    let mut doc = terse_editor::Doc::empty(doc_id);
-    doc.blocks.clear();
-    // Adopt the parsed blocks under fresh ids: the parser numbers from 1, which
-    // would collide with ids the editor hands out later.
-    for block in &parsed.blocks {
-        let id = doc.reserve_id();
-        doc.blocks.push(block.clone_with_id(id));
-    }
-    if doc.blocks.is_empty() {
-        let id = doc.reserve_id();
-        doc.blocks.push(terse_editor::Block::new_paragraph(id));
-    }
-    doc.revision = 1;
-    // The row was just inserted at revision 1, and `save_in_tx` requires a
-    // strictly newer revision — so write the blocks and index directly. The
-    // document is brand new: there is no earlier state to be stale against.
+    let doc = markdown::from_source(doc_id, &content);
     documents::write_new_document(&tx, &doc)?;
     tx.execute(
-        "UPDATE captures SET status = ?1 WHERE id = ?2",
-        params![codes::capture_status(&CaptureStatus::Converted), capture_id],
+        "UPDATE captures SET status = ?1, converted_document_id = ?3 WHERE id = ?2",
+        params![
+            codes::capture_status(&CaptureStatus::Converted),
+            capture_id,
+            doc_id.0
+        ],
     )?;
-    tx.execute("DELETE FROM captures_fts WHERE rowid = ?1", params![capture_id])?;
+    tx.execute(
+        "DELETE FROM captures_fts WHERE rowid = ?1",
+        params![capture_id],
+    )?;
     tx.commit()?;
     Ok(doc_id)
 }
@@ -242,7 +260,8 @@ mod tests {
             .unwrap();
         let doc_id = s.capture_to_document(id).unwrap();
         let doc = s.load_document(doc_id).unwrap().unwrap();
-        assert_eq!(doc.len(), 3);
+        assert_eq!(doc.body_text(), "first\n\nsecond\n\nthird");
+        assert_eq!(doc.len(), 5);
         let mut ids: Vec<u64> = doc.blocks.iter().map(|b| b.id.0).collect();
         let before = ids.len();
         ids.sort_unstable();

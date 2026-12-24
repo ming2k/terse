@@ -1,5 +1,5 @@
 ---
-id: ADR-0027
+id: ADR-0001
 title: "Synchronize with Optics v0.0.91: per-context icons, per-corner radii, and the rpath relay"
 status: accepted
 date: 2026-11-27
@@ -8,13 +8,12 @@ superseded_by: null
 negative_knowledge: true
 ---
 
-# ADR-0027: Synchronize with Optics v0.0.91: per-context icons, per-corner radii, and the rpath relay
+# ADR-0001: Synchronize with Optics v0.0.91: per-context icons, per-corner radii, and the rpath relay
 
-- Status: Accepted
+- Status: Accepted (Amended by [ADR-0003](0003-synchronize-with-optics-v0-0-99-runtime-devtools.md))
 - Date: 2026-11-27
 - Deciders: Terse Architecture Working Group
 - Consulted: App shell, Render, Documentation
-- Amends: [ADR-0023](0023-synchronize-with-optics-v0-0-74-lifecycle-and-standards.md)
 - Extends: Optics ADR-0174 (pure graphics & UI core), Optics ADR-0175 (per-corner
   analytic squircle SDF and unified RRect geometry), Optics ADR-0176 (retired
   `optics` facade), Optics ADR-0177 (motion absorbed into `ui`)
@@ -180,7 +179,7 @@ documentation still described the pre-0.0.74 stack (`iris`, `lens`, `flux`,
   `../optics/crates/*`, so the *actual* build already resolved `v0.0.91` and
   failed. A pinned old tag would only make `main` diverge from the tree the
   project develops against — the exact version skew
-  [Local Optics Development](../dev/optics-local-development.md) exists to
+  [Local Worktree](../dev/local-worktree.md) exists to
   prevent.
 
 ---
@@ -202,10 +201,9 @@ documentation still described the pre-0.0.74 stack (`iris`, `lens`, `flux`,
 
 ## Links
 
-- Upstream: [Optics ADR-0174](../../../optics/docs/adr/0174-pure-graphics-and-ui-core.md),
-  [Optics ADR-0175](../../../optics/docs/adr/0175-per-corner-analytic-squircle-sdf.md),
-  [Optics ADR-0176](../../../optics/docs/adr/0176-retire-rust-optics-facade.md),
+- Upstream: [Optics ADR-0174](../../../optics/docs/adr/0174-pure-graphics-ui-core-retire-format-parsers-3d-and-materials.md),
+  [Optics ADR-0175](../../../optics/docs/adr/0175-per-corner-analytic-squircle-sdf-and-unified-corner-radii.md),
+  [Optics ADR-0176](../../../optics/docs/adr/0176-retire-rust-optics-facade-crate.md),
   [Optics ADR-0177](../../../optics/docs/adr/0177-absorb-motion-into-ui.md)
-- Local Optics development: [docs/dev/optics-local-development.md](../dev/optics-local-development.md)
-- Crate topology: [docs/dev/architecture.md](../dev/architecture.md)
-- ADR index: [ADR README](README.md)
+- Local Optics development: [docs/dev/local-worktree.md](../dev/local-worktree.md)
+- ADR index: [ADR Index](index.md)

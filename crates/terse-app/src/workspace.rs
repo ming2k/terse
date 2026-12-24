@@ -1,442 +1,402 @@
-//! Opening the workspace: health assessment, repair, and the one destructive
-//! action the app is allowed to take.
-//!
-//! # Why this is a module and not a function
-//!
-//! The previous incarnation treated *any* failure to open or verify the database
-//! as corruption and moved the user's file aside. A read-only file, a permission
-//! change, a database from a newer build and a genuinely damaged page all
-//! produced the same outcome: "all your notes are gone", reported only on stderr.
-//! That is the exact failure mode a local-first app cannot have.
-//!
-//! The rules are now explicit and each corresponds to one branch below:
-//!
-//! | situation | action |
-//! |---|---|
-//! | healthy | open |
-//! | index needs rebuild | rebuild it, open |
-//! | read-only | open, and say so — writes will fail loudly |
-//! | schema too new | refuse, tell the user, touch nothing |
-//! | unrecognised schema | refuse, touch nothing |
-//! | genuinely damaged | **ask the user**, then quarantine + recreate |
-//! | cannot tell | refuse, touch nothing |
-//!
-//! The only destructive branch is `Damaged`, and it is gated on an explicit
-//! confirmation. Everything else prefers "tell the user" over "replace their
-//! data".
+//! Admission policy and rolling retention. The store owns the lease, migrations,
+//! verification and atomic publication. No opening path quarantines a database,
+//! deletes attachments or falls back to a new database after an error.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use terse_store::{Health, Store, StoreError};
+use terse_store::{BackupReader, Health, Store, StoreError};
 
-/// How the workspace was opened, and anything the user must be told about.
 #[derive(Debug)]
 pub struct Opened {
+    // Stop the reader before closing the writer and releasing its lease.
+    pub backups: Option<BackupWorker>,
     pub store: Store,
-    /// A message to surface in the status bar on the first frame. Empty when
-    /// there is nothing to say.
     pub notice: String,
 }
 
-/// What went wrong that the user has to decide about.
-#[derive(Debug)]
-pub enum OpenFailure {
-    /// The database is damaged. `quarantined_to` names where the old file was
-    /// moved, so the message can tell the user exactly where their data is.
-    Damaged { path: PathBuf, why: String },
-    /// Everything else: the workspace could not be opened and the user's data is
-    /// untouched. Carries a complete, user-facing sentence.
-    Refused(String),
-}
-
-impl std::error::Error for OpenFailure {}
-
-impl std::fmt::Display for OpenFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            OpenFailure::Damaged { path, why } => write!(
-                f,
-                "the workspace at {} is damaged ({why}). It has not been modified; \
-                 move it aside yourself or run with --db to open another file.",
-                path.display()
-            ),
-            OpenFailure::Refused(msg) => f.write_str(msg),
-        }
+pub fn open(db: &Path) -> terse_store::Result<Opened> {
+    let existing = db.try_exists()?;
+    let store = Store::open(db)?;
+    if store.is_read_only()? {
+        // The editor does not implement a view-only mode. Reject before opening
+        // a writable editor on an unsavable document.
+        return Err(StoreError::ReadOnly);
     }
-}
-
-/// Open the workspace, repairing only what is safe to repair.
-///
-/// `confirm_quarantine` is called with a description of the damage and must
-/// return `true` before anything is moved. In a GUI it puts up a dialog; in
-/// tests it is a closure. Passing `|_| false` makes this function strictly
-/// non-destructive, which is the correct default for any non-interactive caller.
-pub fn open<F>(db: &Path, confirm_quarantine: F) -> Result<Opened, OpenFailure>
-where
-    F: FnOnce(&str) -> bool,
-{
-    let data_dir = db
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(data_dir)
-        .map_err(|e| OpenFailure::Refused(format!("cannot create {}: {e}", data_dir.display())))?;
-
-    let preexisting = db.exists();
-    // Set when the damaged branch replaces the workspace; the healthy-startup
-    // snapshot must not run in that case (a fresh, empty file has nothing to
-    // snapshot and would consume the rotation slot).
-    let mut quarantine_notice: Option<String> = None;
-
-    let opened = match Store::open(db) {
-        Ok(store) => store,
-        Err(e) => return Err(classify_open_error(db, e)),
-    };
-
-    // Assess, then act on the verdict — never on the mere existence of an error.
-    // The notice to surface on the first frame, if any.
     let mut notice = String::new();
-    let store = match opened.health() {
-        Ok(Health::Healthy) => opened,
-        Ok(Health::IndexNeedsRebuild) => {
-            // Derived data: repair it and carry on. Nothing the user wrote is
-            // involved, so there is nothing to ask about.
-            log::warn!("search index needs a rebuild; rebuilding");
-            notice = match opened.reindex() {
-                Ok(()) => "Search index was rebuilt.".to_string(),
-                Err(e) => {
-                    log::warn!("reindex failed: {e}");
-                    format!("Search index could not be rebuilt ({e}); search may be incomplete.")
-                }
-            };
-            opened
-        }
-        Ok(Health::Damaged(why)) => {
-            drop(opened);
-            let description = format!("{} appears to be damaged: {why}", db.display());
-            if !confirm_quarantine(&description) {
-                return Err(OpenFailure::Damaged {
-                    path: db.into(),
-                    why,
-                });
+    match store.health()? {
+        Health::Healthy => (),
+        Health::IndexNeedsRebuild => {
+            store.reindex()?;
+            if store.health()? != Health::Healthy {
+                return Err(StoreError::Conflict("search repair failed validation"));
             }
-            let aside = quarantine(db).map_err(|e| {
-                OpenFailure::Refused(format!("could not move {} aside: {e}", db.display()))
-            })?;
-            // The old file is safe at `aside`; start fresh so the app is usable.
-            let fresh = Store::open(db).map_err(|e| {
-                OpenFailure::Refused(format!("could not create a new workspace: {e}"))
-            })?;
-            log::error!("quarantined {} to {}", db.display(), aside.display());
-            quarantine_notice = Some(format!(
-                "The previous workspace was damaged and has been preserved at {}. \
-                 A new empty workspace was created.",
-                aside.display()
-            ));
-            fresh
+            notice.push_str("Search index rebuilt.");
         }
-        Err(e) => return Err(classify_open_error(db, e)),
+        Health::Damaged(reason) => return Err(StoreError::Corrupt(reason)),
+    }
+    let backups = match BackupWorker::start(&store, existing) {
+        Ok(worker) => Some(worker),
+        Err(e) => {
+            log::error!("cannot start automatic backups: {e}");
+            notice.push_str(" Automatic backups unavailable.");
+            None
+        }
     };
+    Ok(Opened {
+        store,
+        notice,
+        backups,
+    })
+}
 
-    // Rolling snapshot on every healthy startup of an existing workspace
-    // (ADR-0009). A workspace that was just created, or that was just replaced
-    // after damage, has nothing worth snapshotting.
-    if let Some(message) = quarantine_notice {
-        // The replacement notice wins: the user needs to know where their data
-        // went far more than they need to know the index was rebuilt.
-        notice = message;
-    } else if preexisting && notice.is_empty() {
-        if let Err(e) = rolling_backup(&store, data_dir) {
-            log::warn!("rolling backup failed: {e}");
+const KEEP: usize = 5;
+const INTERVAL: Duration = Duration::from_secs(20 * 3600);
+const RETRY: Duration = Duration::from_secs(15 * 60);
+
+/// Only the worker holds the read connection. It sleeps between snapshots,
+/// wakes on shutdown, and never receives editor buffers or a write handle.
+#[derive(Debug)]
+pub struct BackupWorker {
+    stop: mpsc::Sender<()>,
+    task: Option<thread::JoinHandle<()>>,
+    notices: mpsc::Receiver<String>,
+}
+
+impl BackupWorker {
+    fn start(store: &Store, existing: bool) -> terse_store::Result<Self> {
+        let reader = store.backup_reader()?;
+        let (stop, stopped) = mpsc::channel();
+        let (send, notices) = mpsc::sync_channel(1);
+        let task = thread::Builder::new()
+            .name("terse-backup".into())
+            .spawn(move || {
+                // Allow a new workspace to acquire content before its first copy.
+                let mut delay = if existing { Duration::ZERO } else { RETRY };
+                while let Err(mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(delay) {
+                    delay = match rolling_backup(&reader, SystemTime::now()) {
+                        Ok(delay) => delay,
+                        Err(err) => {
+                            log::error!("automatic backup failed: {err}");
+                            let _ = send.try_send(format!(
+                                "Backup failed ({err}). Retrying in 15 minutes."
+                            ));
+                            RETRY
+                        }
+                    };
+                }
+            })?;
+        Ok(Self {
+            stop,
+            task: Some(task),
+            notices,
+        })
+    }
+
+    pub fn take_notice(&self) -> Option<String> {
+        self.notices.try_recv().ok()
+    }
+}
+
+impl Drop for BackupWorker {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if self.task.take().is_some_and(|t| t.join().is_err()) {
+            log::error!("backup worker terminated unexpectedly");
         }
     }
-
-    log::info!("workspace at {}", db.display());
-    Ok(Opened { store, notice })
 }
 
-/// Decide what a failed open *means*, keeping "cannot read" apart from "broken".
-fn classify_open_error(db: &Path, e: StoreError) -> OpenFailure {
-    log::error!("could not open {}: {e}", db.display());
-    match e {
-        StoreError::SchemaTooNew { found, supported } => OpenFailure::Refused(format!(
-            "{} was written by a newer version of Terse (schema v{found}; this build \
-             understands v{supported}). Install the newer version to open it. \
-             The file has not been modified.",
-            db.display()
-        )),
-        StoreError::SchemaUnrecognised => OpenFailure::Refused(format!(
-            "{} is not a Terse workspace this version recognises (it has tables but no \
-             schema version marker). It has not been modified. If it is a copy or a \
-             restore, check that the whole file was copied.",
-            db.display()
-        )),
-        StoreError::ReadOnly => OpenFailure::Refused(format!(
-            "{} is read-only, so Terse cannot open it as a workspace. \
-             Check the file's permissions; nothing has been modified.",
-            db.display()
-        )),
-        StoreError::Busy => OpenFailure::Refused(format!(
-            "{} is locked by another program. Close it and try again; \
-             nothing has been modified.",
-            db.display()
-        )),
-        StoreError::Unavailable(why) => OpenFailure::Refused(format!(
-            "{} could not be opened: {why}. Nothing has been modified.",
-            db.display()
-        )),
-        StoreError::Corrupt(why) => OpenFailure::Damaged {
-            path: db.into(),
-            why,
-        },
-        other => OpenFailure::Refused(format!(
-            "{} could not be opened: {other}. Nothing has been modified.",
-            db.display()
-        )),
-    }
-}
-
-/// Move a database (and its `-wal`/`-shm` siblings) to a timestamped name.
-///
-/// Returns the path of the moved main file so the caller can tell the user where
-/// their data went. The `-wal`/`-shm` files are moved too: leaving them behind
-/// would let SQLite attach a stale log to the *new* database.
-fn quarantine(db: &Path) -> std::io::Result<PathBuf> {
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let mut main_aside = PathBuf::new();
-    for suffix in ["", "-wal", "-shm"] {
-        let mut raw = db.as_os_str().to_os_string();
-        raw.push(suffix);
-        let path = PathBuf::from(raw);
-        if !path.exists() {
+fn rolling_backup(reader: &BackupReader, now: SystemTime) -> terse_store::Result<Duration> {
+    let now = now
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| StoreError::Unavailable("invalid system clock".into()))?
+        .as_secs();
+    let dir = reader.rolling_directory()?;
+    let mut snapshots = Vec::new();
+    for item in std::fs::read_dir(dir)? {
+        let entry = item?;
+        if !entry.file_type()?.is_file() {
             continue;
         }
-        let mut aside = path.as_os_str().to_os_string();
-        aside.push(format!(".damaged-{stamp}"));
-        let aside = PathBuf::from(aside);
-        std::fs::rename(&path, &aside)?;
-        if suffix.is_empty() {
-            main_aside = aside;
-        }
-    }
-    Ok(main_aside)
-}
-
-/// Keep a rotating set of consistent snapshots beside the workspace.
-///
-/// At most one per ~day, newest five kept (ADR-0009). Best-effort: a failure is
-/// logged by the caller and never blocks startup.
-fn rolling_backup(store: &Store, data_dir: &Path) -> Result<(), String> {
-    const KEEP: usize = 5;
-    /// Minimum age of the newest snapshot before another is taken.
-    const MIN_INTERVAL_SECS: u64 = 20 * 3600;
-
-    let dir = data_dir.join("backups");
-    let mut snaps: Vec<PathBuf> = std::fs::read_dir(&dir)
-        .map(|rd| {
-            rd.flatten()
-                .map(|e| e.path())
-                .filter(|p| {
-                    p.file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.starts_with("workspace-") && n.ends_with(".sqlite"))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    snaps.sort();
-
-    if let Some(newest) = snaps.last() {
-        // Gate on the timestamp embedded in the filename, not mtime, which a file
-        // copy can falsify.
-        let fresh = newest
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .and_then(|s| s.strip_prefix("workspace-"))
+        let name = entry.file_name();
+        let Some(stamp) = name
+            .to_str()
+            .and_then(|s| s.strip_prefix("snapshot-"))
+            .and_then(|s| s.strip_suffix(".sqlite"))
+            .filter(|s| s.len() == 20 && s.bytes().all(|b| b.is_ascii_digit()))
             .and_then(|s| s.parse::<u64>().ok())
-            .is_some_and(|ts| {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                now.saturating_sub(ts) < MIN_INTERVAL_SECS
-            });
-        if fresh {
-            return Ok(());
+        else {
+            continue;
+        };
+        if stamp <= now {
+            snapshots.push((stamp, entry.path()));
         }
     }
-
-    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let dest = dir.join(format!("workspace-{ts}.sqlite"));
-    store
-        .backup_to(&dest)
-        .map_err(|e| format!("backup to {} failed: {e}", dest.display()))?;
-    log::info!("workspace backup at {}", dest.display());
-
-    snaps.push(dest);
-    while snaps.len() > KEEP {
-        let oldest = snaps.remove(0);
-        if let Err(e) = std::fs::remove_file(&oldest) {
-            log::warn!("backup: cannot prune {}: {e}", oldest.display());
+    snapshots.sort();
+    // A bad snapshot must not suppress a replacement or count toward retention.
+    if let Some((stamp, path)) = snapshots.last() {
+        let age = Duration::from_secs(now - stamp);
+        if age < INTERVAL && reader.verify_snapshot(path).is_ok() {
+            return Ok(INTERVAL - age);
         }
     }
-    Ok(())
+    let (dest, report) = reader.rolling_snapshot_with_report(now)?;
+    log::info!("published workspace backup at {}", dest.display());
+    // Keep the newest KEEP verified snapshots and the newest KEEP with
+    // fully resolved references. Usually these are exactly the same files.
+    let mut kept = 1;
+    let mut resolved = usize::from(report.is_clean());
+    if resolved == 0 {
+        log::warn!("backup contains unresolved attachments, preserving complete recovery points");
+    }
+    for (_, path) in snapshots.iter().rev() {
+        let clean = match reader.verify_snapshot(path) {
+            Ok(report) => report.is_clean(),
+            Err(e) => {
+                log::warn!("preserving unverified snapshot {}: {e}", path.display());
+                continue;
+            }
+        };
+        if kept < KEEP || (clean && resolved < KEEP) {
+            kept += 1;
+            resolved += usize::from(clean);
+        } else {
+            std::fs::remove_file(path)?;
+        }
+    }
+    Ok(INTERVAL)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn dir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!(
-            "terse-open-{tag}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&d).unwrap();
-        d
-    }
-
-    fn refuse(_: &str) -> bool {
-        false
-    }
-
-    fn accept(_: &str) -> bool {
-        true
-    }
+    use tempfile::tempdir;
 
     #[test]
-    fn a_fresh_workspace_opens_with_no_notice() {
-        let d = dir("fresh");
-        let path = d.join("w.sqlite");
-        let opened = open(&path, refuse).unwrap();
+    fn new_workspace_opens_and_bad_input_is_never_quarantined() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("db");
+        let opened = open(&db).unwrap();
         assert_eq!(opened.notice, "");
         assert!(opened.store.list_documents().unwrap().is_empty());
-        let _ = std::fs::remove_dir_all(&d);
+        drop(opened);
+        let invalid = dir.path().join("unknown");
+        std::fs::write(&invalid, b"invalid").unwrap();
+        assert!(open(&invalid).is_err());
+        assert_eq!(std::fs::read(invalid).unwrap(), b"invalid");
     }
 
     #[test]
-    fn an_existing_workspace_is_snapshotted_on_open() {
-        let d = dir("snap");
-        let path = d.join("w.sqlite");
+    fn new_workspace_directories_do_not_take_over_journal_or_backup_names() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("new/nested/notes");
+        drop(open(&db).unwrap());
+        assert!(db.exists());
+        for component in [
+            "other-wal",
+            "other-journal",
+            "other.backups",
+            "new-workspace.terse-lock",
+        ] {
+            let reserved = db.parent().unwrap().join(component);
+            assert!(open(&reserved.join("another")).is_err());
+            assert!(!reserved.exists(), "{}", reserved.display());
+        }
+    }
+
+    #[test]
+    fn unsupported_files_and_read_only_files_do_not_start_maintenance() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("db");
+        let s = Store::create(&db).unwrap();
+        let folder = dir.path().join("db.backups");
+        s.conn()
+            .execute("UPDATE meta SET value='99' WHERE key='schema_version'", [])
+            .unwrap();
+        drop(s);
+        let before = std::fs::read(&db).unwrap();
+        assert!(matches!(
+            open(&db),
+            Err(StoreError::SchemaTooNew { found: 99, .. })
+        ));
+        assert_eq!(std::fs::read(&db).unwrap(), before);
+        assert!(!folder.exists());
+        #[cfg(unix)]
         {
-            let opened = open(&path, refuse).unwrap();
-            opened.store.create_document("x").unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            let db = dir.path().join("read-only");
+            drop(Store::create(&db).unwrap());
+            std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o444)).unwrap();
+            assert!(matches!(open(&db), Err(StoreError::ReadOnly)));
         }
-        let opened = open(&path, refuse).unwrap();
-        assert_eq!(opened.store.list_documents().unwrap().len(), 1);
-        let snaps = std::fs::read_dir(d.join("backups")).unwrap().count();
-        assert_eq!(snaps, 1);
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    /// The bug this module exists for: damage is the *only* thing that may lead
-    /// to moving a file, and only with confirmation.
-    #[test]
-    fn damage_without_confirmation_touches_nothing() {
-        let d = dir("damage-refused");
-        let path = d.join("w.sqlite");
-        std::fs::write(&path, b"not a database at all").unwrap();
-        let before = std::fs::read(&path).unwrap();
-
-        let err = open(&path, refuse).unwrap_err();
-        assert!(matches!(err, OpenFailure::Refused(_) | OpenFailure::Damaged { .. }));
-        // Whatever the classification, the file is untouched and still there.
-        assert_eq!(std::fs::read(&path).unwrap(), before);
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    /// A newer schema is refused with a message that names the versions, and the
-    /// file is not modified.
-    #[test]
-    fn a_newer_schema_is_refused_and_preserved() {
-        let d = dir("newer");
-        let path = d.join("w.sqlite");
-        {
-            let opened = open(&path, refuse).unwrap();
-            opened.store.create_document("future").unwrap();
-            opened
-                .store
-                .conn()
-                .execute(
-                    "UPDATE meta SET value = '99' WHERE key = 'schema_version'",
-                    [],
-                )
-                .unwrap();
-        }
-        let before = std::fs::read(&path).unwrap();
-
-        let err = open(&path, accept).unwrap_err();
-        match err {
-            OpenFailure::Refused(msg) => {
-                assert!(msg.contains("newer version"), "message was: {msg}");
-                assert!(msg.contains("99"), "message was: {msg}");
-            }
-            other => panic!("expected Refused, got {other}"),
-        }
-        assert_eq!(std::fs::read(&path).unwrap(), before);
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    /// A read-only workspace opens; the notice explains that writes will fail,
-    /// and no file moves.
-    #[cfg(unix)]
-    #[test]
-    fn a_read_only_workspace_opens_with_a_notice() {
-        use std::os::unix::fs::PermissionsExt;
-        let d = dir("readonly");
-        let path = d.join("w.sqlite");
-        {
-            let opened = open(&path, refuse).unwrap();
-            opened.store.create_document("kept").unwrap();
-            opened
-                .store
-                .conn()
-                .pragma_update(None, "wal_checkpoint", "TRUNCATE")
-                .unwrap();
-        }
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
-
-        match open(&path, refuse) {
-            Ok(opened) => {
-                // Opened: the content is readable and the file is in place.
-                assert_eq!(opened.store.list_documents().unwrap().len(), 1);
-                assert!(path.exists());
-            }
-            Err(OpenFailure::Refused(msg)) => {
-                // Also acceptable: refusing cleanly rather than opening.
-                assert!(path.exists(), "a refused open must not move the file");
-                assert!(!msg.is_empty());
-            }
-            Err(other) => panic!("unexpected failure: {other}"),
-        }
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
-    fn quarantine_preserves_the_file_under_a_damaged_name() {
-        let d = dir("quarantine");
-        let path = d.join("w.sqlite");
-        std::fs::write(&path, b"whatever").unwrap();
-        let aside = quarantine(&path).unwrap();
-        assert!(!path.exists());
-        assert_eq!(std::fs::read(&aside).unwrap(), b"whatever");
-        assert!(aside
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .contains(".damaged-"));
-        let _ = std::fs::remove_dir_all(&d);
+    fn same_directory_databases_do_not_share_media_or_rotation() {
+        let dir = tempdir().unwrap();
+        let a = dir.path().join("a.sqlite");
+        let b = dir.path().join("b.sqlite");
+        let legacy = dir.path().join("blobs");
+        std::fs::create_dir(&legacy).unwrap();
+        std::fs::write(legacy.join("user-file"), b"unowned").unwrap();
+        let first = open(&a).unwrap();
+        let second = open(&b).unwrap();
+        let meta = first
+            .store
+            .put_blob(b"retained", "image/png", None)
+            .unwrap();
+        first
+            .store
+            .conn()
+            .execute("UPDATE blobs SET unreferenced_at='2000-01-01'", [])
+            .unwrap();
+        assert_ne!(first.store.workspace_id(), second.store.workspace_id());
+        drop(first);
+        drop(second);
+        drop(open(&b).unwrap());
+        let reopened = open(&a).unwrap();
+        assert_eq!(reopened.store.read_blob(&meta.hash).unwrap(), b"retained");
+        assert_eq!(std::fs::read(legacy.join("user-file")).unwrap(), b"unowned");
+    }
+
+    #[test]
+    fn failed_media_check_preserves_every_recovery_point_until_repaired() {
+        use std::collections::BTreeMap;
+        let dir = tempdir().unwrap();
+        let store = Store::create(&dir.path().join("notes")).unwrap();
+        let payload = b"good";
+        store.put_blob(payload, "image/png", None).unwrap();
+        let reader = store.backup_reader().unwrap();
+        let folder = reader.rolling_directory().unwrap();
+        let files = || {
+            std::fs::read_dir(&folder)
+                .unwrap()
+                .map(|entry| {
+                    let path = entry.unwrap().path();
+                    let bytes = std::fs::read(&path).unwrap();
+                    (path, bytes)
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
+
+        let mut due = UNIX_EPOCH + INTERVAL;
+        for _ in 0..KEEP {
+            rolling_backup(&reader, due).unwrap();
+            due += INTERVAL;
+        }
+        let mut before = files();
+        assert_eq!(before.len(), KEEP);
+        store
+            .conn()
+            .execute("UPDATE blob_payloads SET data=?1", [b"oops".as_slice()])
+            .unwrap();
+        assert!(matches!(
+            rolling_backup(&reader, due),
+            Err(StoreError::BlobCorrupt { .. })
+        ));
+        assert_eq!(files(), before);
+
+        store.put_blob(payload, "image/png", None).unwrap();
+        rolling_backup(&reader, due).unwrap();
+        let mut after = files();
+        assert_eq!(after.len(), KEEP);
+        let (oldest, _) = before.pop_first().unwrap();
+        let (newest, _) = after.pop_last().unwrap();
+        assert!(!oldest.exists());
+        reader.verify_snapshot(&newest).unwrap();
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn unresolved_references_never_displace_resolved_recovery_points() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("notes");
+        let store = Store::create(&db).unwrap();
+        let payload = b"recoverable";
+        let hash = store.put_blob(payload, "image/png", None).unwrap().hash;
+        let id = store.create_document().unwrap();
+        let mut note = store.load_document(id).unwrap().unwrap();
+        note.blocks[0].text = format!("![image]({})", hash.uri());
+        store.save_document(&note).unwrap();
+        let reader = store.backup_reader().unwrap();
+        let folder = reader.rolling_directory().unwrap();
+        let mut due = UNIX_EPOCH;
+        let mut rotate = || {
+            due += INTERVAL;
+            rolling_backup(&reader, due).unwrap();
+            let mut paths: Vec<_> = std::fs::read_dir(&folder)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            paths.sort();
+            paths
+        };
+        for _ in 1..KEEP {
+            rotate();
+        }
+        let complete = rotate();
+        assert_eq!(complete.len(), KEEP);
+
+        // Metadata and bytes can disappear together. The resulting reference
+        // looks like a pasted URI, so text backups must still be possible.
+        store.conn().execute("DELETE FROM blobs", []).unwrap();
+        assert!(!Store::verify_file(&db).unwrap().is_clean());
+        for _ in 0..KEEP {
+            rotate();
+        }
+        let mixed = rotate();
+        assert_eq!(mixed.len(), KEEP * 2);
+        assert_eq!(&mixed[..KEEP], complete.as_slice());
+        assert!(
+            !Store::verify_file(mixed.last().unwrap())
+                .unwrap()
+                .is_clean()
+        );
+        let restored = dir.path().join("restored");
+        Store::restore_from(&complete[0], &restored).unwrap();
+        let recovered = Store::open_existing(&restored).unwrap();
+        let bytes = recovered.read_blob(&hash).unwrap();
+        assert_eq!(bytes, payload);
+        store.put_blob(&bytes, "image/png", None).unwrap();
+        for remaining in (0..KEEP).rev() {
+            let retained = rotate();
+            assert_eq!(retained.len(), KEEP + remaining);
+            assert_eq!(&retained[..remaining], &complete[KEEP - remaining..]);
+        }
+    }
+
+    #[test]
+    fn production_rotation_only_counts_complete_owned_snapshots() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("db");
+        let s = Store::create(&db).unwrap();
+        let reader = s.backup_reader().unwrap();
+        let folder = reader.rolling_directory().unwrap();
+        let now = UNIX_EPOCH + INTERVAL;
+        rolling_backup(&reader, now).unwrap();
+        let first = folder.join(format!("snapshot-{:020}.sqlite", INTERVAL.as_secs()));
+        assert!(first.exists());
+        assert!(matches!(open(&first), Err(StoreError::Conflict(_))));
+        assert_eq!(
+            rolling_backup(&reader, now + Duration::from_secs(1)).unwrap(),
+            INTERVAL - Duration::from_secs(1)
+        );
+        let stray = folder.join("snapshot-00000000000000072002.sqlite");
+        let foreign = folder.join("snapshot-00000000000000072003.sqlite");
+        std::fs::write(&stray, b"incomplete").unwrap();
+        let other = dir.path().join("other");
+        Store::open_memory().unwrap().backup_to(&other).unwrap();
+        std::fs::rename(&other, &foreign).unwrap();
+        rolling_backup(&reader, now + Duration::from_secs(5)).unwrap();
+        for i in 2..=7 {
+            rolling_backup(&reader, now + INTERVAL * i).unwrap();
+        }
+        assert!(!first.exists());
+        assert!(foreign.exists());
+        assert_eq!(std::fs::read(stray).unwrap(), b"incomplete");
+        assert_eq!(std::fs::read_dir(folder).unwrap().count(), KEEP + 2);
     }
 }

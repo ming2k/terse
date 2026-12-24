@@ -29,7 +29,7 @@ pub enum Command {
     /// Forward-delete one word.
     DeleteWord,
     /// Enter: split the block at the caret.
-    SplitBlock,
+    SplitBlock { continue_markers: bool },
     /// Change the focused block's kind.
     SetBlockKind { kind: BlockKind },
     /// Indent the focused block in or out.
@@ -120,13 +120,28 @@ impl Transaction {
     }
 
     pub fn undo(&self, editor: &mut Editor) {
-        *editor.doc_mut() = self.before_doc.clone();
-        editor.set_selection(self.before_sel);
+        Self::restore(editor, &self.after_doc, &self.before_doc, self.before_sel);
     }
 
     pub fn redo(&self, editor: &mut Editor) {
-        *editor.doc_mut() = self.after_doc.clone();
-        editor.set_selection(self.after_sel);
+        Self::restore(editor, &self.before_doc, &self.after_doc, self.after_sel);
+    }
+
+    /// Direct replay, like History, restores only the content and selection.
+    /// A stale transaction cannot replace intervening edits or another note.
+    fn restore(editor: &mut Editor, expected: &Doc, target: &Doc, sel: Selection) {
+        let doc = editor.doc_mut();
+        if !doc.same_origin(expected)
+            || !doc.same_origin(target)
+            || doc.revision < expected.revision
+            || doc.blocks != expected.blocks
+        {
+            return;
+        }
+        doc.blocks.clone_from(&target.blocks);
+        doc.retain_block_ids(target.next_block_id());
+        doc.bump();
+        editor.set_selection(sel);
     }
 }
 
@@ -138,7 +153,9 @@ fn apply_command(editor: &mut Editor, cmd: &Command) -> Result<(), EditError> {
         Command::Delete => editor.delete_forward(),
         Command::BackspaceWord => editor.backspace_word(),
         Command::DeleteWord => editor.delete_word(),
-        Command::SplitBlock => editor.split_block(),
+        Command::SplitBlock { continue_markers } => {
+            editor.split_with_continuation(*continue_markers)
+        }
         Command::SetBlockKind { kind } => editor.set_block_kind(*kind),
         Command::Indent { out } => editor.indent(*out),
         Command::ToggleMark { kind } => editor.toggle_mark(*kind),
@@ -153,11 +170,8 @@ fn apply_command(editor: &mut Editor, cmd: &Command) -> Result<(), EditError> {
 // Paste
 // ---------------------------------------------------------------------------
 
-/// Paste `text` at the caret. Inside a code block the text is inserted
-/// literally (a `#` there is content, not a heading); anywhere else it is
-/// parsed as Markdown first — Typora's convention — so lists, headings and
-/// inline marks survive the clipboard round-trip. Plain single-line text
-/// takes the same path: the parser returns one unmarked paragraph.
+/// Pasted Markdown already contains all of its delimiters. Preserve the
+/// source without interpreting annotations or discarding blank lines.
 fn paste(editor: &mut Editor, text: &str) {
     // Clipboard text may carry CRLF (or lone CR) line endings; normalize
     // before parsing so no stray '\r' survives in blocks.
@@ -173,16 +187,10 @@ fn paste(editor: &mut Editor, text: &str) {
         paste_literal(editor, &normalized);
         return;
     }
-    let parsed = markdown::parse(DocId(0), &normalized);
+    let parsed = markdown::from_source(DocId(0), &normalized);
     let blocks = parsed.blocks;
     if blocks.len() == 1 && blocks[0].kind() == BlockKind::Paragraph {
-        if blocks[0].spans().is_empty() && blocks[0].text.contains('\n') {
-            // Plain multi-line text keeps the historical one-block-per-line
-            // behaviour instead of collapsing into soft breaks.
-            paste_literal(editor, &normalized);
-        } else {
-            paste_inline(editor, &blocks[0]);
-        }
+        paste_inline(editor, &blocks[0]);
     } else {
         paste_blocks(editor, blocks);
     }
@@ -204,7 +212,7 @@ fn paste_literal(editor: &mut Editor, text: &str) {
 }
 
 /// Single-paragraph paste: the parsed inline *source* is inserted verbatim,
-/// so delimiters land as real characters (ADR-0021).
+/// so delimiters land as real characters.
 fn paste_inline(editor: &mut Editor, incoming: &Block) {
     if !editor.selection().is_caret() {
         editor.delete_selection();
@@ -215,7 +223,7 @@ fn paste_inline(editor: &mut Editor, incoming: &Block) {
 /// Multi-block paste: a wholly empty current block is replaced; otherwise
 /// the current block splits at the caret and the parsed blocks land between
 /// head and tail. Every incoming block is re-id'd from the target doc's
-/// allocator — `markdown::parse` hands out ids from `BlockId::FIRST`, which
+/// allocator — `markdown::from_source` hands out ids from `BlockId::FIRST`, which
 /// would collide with the live document. The caret ends at the end of the
 /// last pasted block.
 fn paste_blocks(editor: &mut Editor, blocks: Vec<Block>) {
@@ -266,7 +274,7 @@ fn remove_block(editor: &mut Editor, id: BlockId) -> Result<(), EditError> {
     };
     if editor.doc().len() <= 1 {
         let doc = editor.doc_mut();
-        // Clearing the source leaves a plain empty paragraph (ADR-0022).
+        // Clearing the source leaves a plain empty paragraph.
         doc.blocks[idx].text.clear();
         doc.bump();
         editor.set_selection(Selection::caret(Position::new(id, 0)));
@@ -312,15 +320,53 @@ mod tests {
         let tx = Transaction::apply(&mut e, Command::InsertText { text: "!".into() }).unwrap();
         assert_eq!(e.doc().blocks[0].text, "hi!");
         assert_ne!(e.doc().revision, rev0);
-        // "undo" by restoring before-state
-        let Transaction {
-            before_doc,
-            before_sel,
-            ..
-        } = tx;
-        *e.doc_mut() = before_doc;
-        e.set_selection(before_sel);
+        tx.undo(&mut e);
         assert_eq!(e.doc().blocks[0].text, "hi");
+        assert_eq!(e.selection(), tx.before_sel);
+        e.insert_text(" other");
+        tx.redo(&mut e);
+        assert_eq!(e.doc().body_text(), "hi other");
+    }
+
+    #[test]
+    fn direct_replay_preserves_origin_version_and_allocator() {
+        let loaded = |session| {
+            Editor::new(Doc::from_loaded(
+                DocId(7),
+                vec![Block::new_paragraph(BlockId::FIRST)],
+                8,
+                BlockId(2),
+                [session; 16],
+            ))
+        };
+        let mut e = loaded(1);
+        let tx = Transaction::apply(
+            &mut e,
+            Command::SplitBlock {
+                continue_markers: false,
+            },
+        )
+        .unwrap();
+        let rev = e.doc().revision;
+        e.doc_mut().mark_persisted(9);
+        tx.undo(&mut e);
+        assert_eq!(e.doc().len(), 1);
+        assert!(e.doc().revision > rev);
+        assert_eq!(e.doc().base_version, 9);
+        assert_eq!(e.doc().next_block_id(), BlockId(3));
+
+        let mut other = loaded(2);
+        tx.redo(&mut other);
+        assert!(other.doc().belongs_to([2; 16]));
+        assert_eq!(other.doc().len(), 1);
+
+        let rev = e.doc().revision;
+        e.doc_mut().mark_persisted(10);
+        tx.redo(&mut e);
+        assert_eq!(e.doc().len(), 2);
+        assert!(e.doc().revision > rev);
+        assert_eq!(e.doc().base_version, 10);
+        assert_eq!(e.doc().next_block_id(), BlockId(3));
     }
 
     // -- RemoveBlock: structural removal (no byte-counted backspace loop) -----
@@ -416,7 +462,7 @@ mod tests {
 
     #[test]
     fn paste_markdown_blocks_lands_verbatim_source() {
-        // ADR-0022: a pasted line keeps its own marker, and the kinds follow
+        // A pasted line keeps its own marker, and the kinds follow
         // from those bytes.
         let mut e = Editor::new(Doc::empty(DocId(1)));
         Transaction::apply(
@@ -430,9 +476,23 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(texts(&e), ["# Title", "- one", "- two"]);
+        assert_eq!(texts(&e), ["# Title", "", "- one", "- two"]);
         assert_eq!(e.doc().blocks[0].kind(), BlockKind::Heading { level: 1 });
-        assert_eq!(e.doc().blocks[1].kind(), BlockKind::Bullet);
+        assert_eq!(e.doc().blocks[2].kind(), BlockKind::Bullet);
+    }
+
+    #[test]
+    fn paste_preserves_a_recovery_drafts_blank_lines_and_comments() {
+        let source = "\n<!-- id:b9 -->\n  \n<!-- id:b1 --> 正文\n\n";
+        let mut e = Editor::new(Doc::empty(DocId(1)));
+        Transaction::apply(
+            &mut e,
+            Command::Paste {
+                text: source.into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(e.doc().body_text(), source);
     }
 
     #[test]
@@ -451,7 +511,7 @@ para"
         )
         .unwrap();
         // Pasted source lands verbatim, between head and tail.
-        assert_eq!(texts(&e), ["hello ", "# H", "para", "world"]);
+        assert_eq!(texts(&e), ["hello ", "# H", "", "para", "world"]);
     }
 
     #[test]

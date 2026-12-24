@@ -2,7 +2,7 @@
 
 Contributor reference for the environment variables that influence a local
 Terse build or run. User-facing preferences are *not* environment variables —
-they persist in the workspace `meta` table (see the
+they persist in the workspace `settings` table (see the
 [Settings Reference](../reference/settings.md)).
 
 ---
@@ -31,23 +31,24 @@ There is no `NO_COLOR` handling in this binary: `env_logger` writes plain
 ### Headless / CI run with software Vulkan
 
 ```bash
-LIBGL_ALWAYS_SOFTWARE=1 cargo test --workspace
+LIBGL_ALWAYS_SOFTWARE=1 ./scripts/with-optics.sh python3 -B scripts/check_persistence.py --full
 ```
 
 ### Verbose store logging against a scratch database
 
 ```bash
-RUST_LOG=terse=debug,terse_store=trace \
-cargo run --bin terse -- --db /tmp/scratch.sqlite
+scratch=$(mktemp -d) &&
+  RUST_LOG=terse=debug,terse_store=trace cargo run --bin terse -- --db "$scratch/workspace.sqlite"
 ```
 
-### Isolated workspace that never touches your real notes
+### Run against a fresh database
 
 ```bash
-mkdir -p /tmp/terse-dev
-cargo run --bin terse -- --db /tmp/terse-dev/workspace.sqlite
+scratch=$(mktemp -d) &&
+  cargo run --bin terse -- --db "$scratch/workspace.sqlite"
 ```
 
 The `--db` flag relocates the database, its WAL siblings, the advisory lock and
-the `backups/` directory beside the given path, so a scratch run cannot collide
-with your primary workspace.
+the `<database>.backups/<workspace-id>/` directory beside the given path.
+Crash logs and fallback draft recovery can still use the application profile.
+Use the [test runner](persistence-guardrails.md) for isolated automated drills.

@@ -137,8 +137,9 @@ mod tests {
     #[test]
     fn relations_require_existing_endpoints() {
         let s = Store::open_memory().unwrap();
-        assert!(s
-            .add_relation(1, RelationType::Supports, 2, Origin::User)
-            .is_err());
+        assert!(
+            s.add_relation(1, RelationType::Supports, 2, Origin::User)
+                .is_err()
+        );
     }
 }

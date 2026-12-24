@@ -9,11 +9,13 @@
 //! - [`TextEngine`] — a shaping + recording context wrapping `optics_text::Text`.
 //! - [`layout`] — text layout and CJK-aware line wrapping.
 
+pub mod canvas;
 pub mod color;
 pub mod layout;
 pub mod text;
 pub mod theme;
 
+pub use canvas::draw_image_rrect;
 pub use color::Rgba;
 pub use layout::WrappedLine;
 pub use text::TextEngine;

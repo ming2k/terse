@@ -11,7 +11,7 @@
 //! | [`captures`] | the quick-capture inbox and promotion into notes |
 //! | [`graph`] | knowledge objects and typed relations |
 //! | [`search`] | index form, query form, and the types that keep them apart |
-//! | [`schema`] | versioned migrations and the baseline DDL |
+//! | `schema` | versioned migrations and the baseline DDL |
 //! | [`error`] | the error taxonomy that decides what a caller may conclude |
 //! | [`codes`] | the SQL representation of every enum, both directions |
 //! | [`fsutil`] | atomic, durable file writes for exports |
@@ -27,9 +27,10 @@
 //! 3. **The index is derived, never authoritative.** It is written in the same
 //!    transaction as the content it describes, idempotently, and can be rebuilt
 //!    from scratch at any time ([`Store::reindex`]).
-//! 4. **"Cannot read" is not "is broken".** [`StoreError::is_corruption`] is the
-//!    only question that justifies moving a user's data aside (`error`).
+//! 4. **Failure preserves the workspace.** Opening never quarantines a file
+//!    or substitutes an empty workspace when validation fails.
 
+pub mod blobs;
 pub mod captures;
 pub mod codes;
 pub mod documents;
@@ -37,10 +38,18 @@ pub mod entity;
 pub mod error;
 pub mod fsutil;
 pub mod graph;
+#[cfg(feature = "test-support")]
 pub mod schema;
+#[cfg(not(feature = "test-support"))]
+mod schema;
 pub mod search;
 pub mod settings;
+mod workspace;
 
+pub use blobs::{
+    BLOB_URI_SCHEME, BlobGcReport, BlobHash, BlobMeta, BlobStats, BlobVerification,
+    DEFAULT_GC_GRACE,
+};
 pub use documents::DocumentStatus;
 pub use entity::*;
 pub use error::{Result, StoreError};
@@ -48,25 +57,29 @@ pub use fsutil::write_atomic;
 pub use schema::SCHEMA_VERSION;
 pub use search::{IndexText, Matcher};
 pub use settings::{Settings, ThemeMode};
+pub use workspace::BackupReader;
 
-use std::path::Path;
+use std::path::PathBuf;
+use std::time::Duration;
 
 use rusqlite::Connection;
 
 use terse_editor::DocId;
 
-/// Outcome of a save attempt.
-///
-/// The distinction matters to the caller: `Saved` means the buffer is durable,
-/// `Unchanged` means the store already held this revision or newer and the
-/// buffer must **not** be treated as authoritative any more. Both are successes;
-/// conflating them is how a stale window silently overwrites a newer one.
+/// A commit receipt. Unchanged requires equivalent persisted content.
+/// A different draft based on a stale version is a conflict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SaveOutcome {
-    /// The document was written.
-    Saved,
-    /// The store already held a revision at least this new.
-    Unchanged,
+    Saved { version: u64 },
+    Unchanged { version: u64 },
+}
+
+impl SaveOutcome {
+    pub fn version(self) -> u64 {
+        match self {
+            Self::Saved { version } | Self::Unchanged { version } => version,
+        }
+    }
 }
 
 /// The verdict of [`Store::health`].
@@ -138,57 +151,19 @@ pub struct SearchHit {
     pub title: String,
 }
 
-/// A SQLite connection configured for Terse.
-///
-/// One `Store` per process (the app holds a single-instance lock). The type is
-/// `Send` but not `Sync`: SQLite serialises internally, and sharing one handle
-/// across threads is a decision to revisit when there is a background worker to
-/// justify it, not something to permit speculatively.
+/// The connection closes before the workspace lease is released.
+/// Only test builds can bypass the typed application API.
 #[derive(Debug)]
 pub struct Store {
     conn: Connection,
+    workspace_id: String,
+    session_id: [u8; 16],
+    path: Option<PathBuf>,
+    _lease: Option<std::fs::File>,
 }
 
 impl Store {
-    /// Open (or create) the workspace database at `path`, run migrations, and
-    /// apply the recommended pragmas. The path's parent directory must exist.
-    ///
-    /// Fails with a *typed* reason: [`StoreError::Unavailable`],
-    /// [`StoreError::ReadOnly`], [`StoreError::SchemaTooNew`],
-    /// [`StoreError::SchemaUnrecognised`] or [`StoreError::Corrupt`]. Only the
-    /// last one means the file should be replaced.
-    pub fn open(path: &Path) -> Result<Store> {
-        let mut conn = Connection::open(path)?;
-        Self::configure(&conn)?;
-        schema::migrate(&mut conn)?;
-        Ok(Store { conn })
-    }
-
-    /// Open an in-memory database (for tests).
-    pub fn open_memory() -> Result<Store> {
-        let mut conn = Connection::open_in_memory()?;
-        Self::configure(&conn)?;
-        schema::migrate(&mut conn)?;
-        Ok(Store { conn })
-    }
-
-    fn configure(conn: &Connection) -> Result<()> {
-        // WAL: readers don't block the writer (ADR-0004).
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        // Foreign keys on, so a dependent row cannot outlive its parent.
-        conn.pragma_update(None, "foreign_keys", "ON")?;
-        // A short busy window so transient contention retries rather than fails.
-        conn.pragma_update(None, "busy_timeout", 3000)?;
-        // NORMAL is safe under WAL: a commit survives a process crash, and only
-        // an OS-level power loss can lose the last transactions. FULL would
-        // double the fsyncs for a guarantee a single-user desktop app does not
-        // need.
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
-        Ok(())
-    }
-
-    /// Borrow the underlying connection. Intended for tests and maintenance
-    /// tooling; application code should go through the typed methods.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn conn(&self) -> &Connection {
         &self.conn
     }
@@ -198,8 +173,8 @@ impl Store {
     // -----------------------------------------------------------------
 
     /// Create a new empty note and return its id.
-    pub fn create_document(&self, title: &str) -> Result<DocId> {
-        documents::create(&self.conn, title)
+    pub fn create_document(&self) -> Result<DocId> {
+        documents::create(&self.conn)
     }
 
     /// Persist a whole document.
@@ -207,11 +182,20 @@ impl Store {
     /// `doc.title` is not an input: the stored title is derived from the source
     /// on every save, so it can never drift from the content.
     pub fn save_document(&self, doc: &terse_editor::Doc) -> Result<SaveOutcome> {
-        documents::save(&self.conn, doc)
+        documents::save(&self.conn, doc, self.session_id)
     }
 
+    /// Includes read-only trash snapshots for inspection and export. After a
+    /// restore, reload the active document before editing it.
     pub fn load_document(&self, id: DocId) -> Result<Option<terse_editor::Doc>> {
-        documents::load(&self.conn, id)
+        documents::load(&self.conn, id, self.session_id)
+    }
+
+    /// Only return an editable draft from the current session.
+    pub fn load_active_document(&self, id: DocId) -> Result<Option<terse_editor::Doc>> {
+        Ok(self
+            .load_document(id)?
+            .filter(|doc| doc.belongs_to(self.session_id)))
     }
 
     /// Active notes, newest first.
@@ -227,6 +211,12 @@ impl Store {
     /// Soft-delete: hidden from lists and search, recoverable.
     pub fn trash_document(&self, id: DocId) -> Result<()> {
         documents::trash(&self.conn, id)
+    }
+
+    /// Save the open draft, move it to trash and load an active replacement
+    /// in a single transaction. Keep the current editor on any error.
+    pub fn trash_open_document(&self, doc: &terse_editor::Doc) -> Result<terse_editor::Doc> {
+        documents::trash_open(&self.conn, doc, self.session_id)
     }
 
     /// Undo a trash.
@@ -307,15 +297,16 @@ impl Store {
         let Some(matcher) = Matcher::new(query) else {
             return Ok(Vec::new());
         };
-        let mut out = Vec::new();
+        let mut out = self.match_documents(&matcher)?;
         {
             let mut stmt = self.conn.prepare_cached(
-                "SELECT rowid, title FROM documents_fts
-                  WHERE documents_fts MATCH ?1 ORDER BY rank LIMIT 100",
+                "SELECT c.id, substr(c.content, 1, 80) FROM captures_fts
+                   JOIN captures c ON c.id = captures_fts.rowid
+                  WHERE captures_fts MATCH ?1 AND c.status = 'inbox' ORDER BY rank LIMIT 100",
             )?;
             let rows = stmt.query_map([matcher.as_str()], |r| {
                 Ok(SearchHit {
-                    kind: SearchKind::Document,
+                    kind: SearchKind::Capture,
                     id: r.get(0)?,
                     title: r.get(1)?,
                 })
@@ -324,14 +315,28 @@ impl Store {
                 out.push(row?);
             }
         }
+        Ok(out)
+    }
+
+    /// Search just the notes, without querying unrelated indexes.
+    pub fn search_documents(&self, query: &str) -> Result<Vec<SearchHit>> {
+        match Matcher::new(query) {
+            Some(matcher) => self.match_documents(&matcher),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    fn match_documents(&self, matcher: &Matcher) -> Result<Vec<SearchHit>> {
+        let mut out = Vec::new();
         {
             let mut stmt = self.conn.prepare_cached(
-                "SELECT rowid, substr(content, 1, 80) FROM captures_fts
-                  WHERE captures_fts MATCH ?1 ORDER BY rank LIMIT 100",
+                "SELECT d.id, d.title FROM documents_fts
+                   JOIN documents d ON d.id = documents_fts.rowid
+                  WHERE documents_fts MATCH ?1 AND d.status = 'active' ORDER BY rank LIMIT 100",
             )?;
             let rows = stmt.query_map([matcher.as_str()], |r| {
                 Ok(SearchHit {
-                    kind: SearchKind::Capture,
+                    kind: SearchKind::Document,
                     id: r.get(0)?,
                     title: r.get(1)?,
                 })
@@ -359,49 +364,9 @@ impl Store {
     // Health
     // -----------------------------------------------------------------
 
-    /// Assess the workspace's health.
-    ///
-    /// Three outcomes, because there are three genuinely different situations
-    /// and collapsing them is what makes a self-healing startup destructive:
-    ///
-    /// - [`Health::Healthy`] — everything verified.
-    /// - [`Health::IndexNeedsRebuild`] — the *content* is fine, but the FTS5
-    ///   index could not be validated (it needs to write, so a read-only file
-    ///   always lands here; so does genuine index damage). Rebuilding the index
-    ///   fixes it, and the index is derived data, so this is never a reason to
-    ///   touch the notes.
-    /// - [`Health::Damaged`] — SQLite's own structural check failed. This is the
-    ///   only verdict that ever justifies moving a file aside.
-    ///
-    /// Returns `Err` when even the check could not run, which is "cannot tell",
-    /// not "broken".
+    /// Structural and relational checks. Use verify_blobs for payload digests.
     pub fn health(&self) -> Result<Health> {
-        let verdict: String = self
-            .conn
-            .query_row("PRAGMA quick_check", [], |r| r.get(0))?;
-        if verdict == "ok" {
-            return Ok(Health::Healthy);
-        }
-        // SQLite reports an FTS5 index it cannot validate as a failed check. The
-        // base tables are still checkable, so verify those directly: if the
-        // relational structure is sound, only the derived index is in question.
-        if verdict.contains("inverted index") {
-            let mut stmt = self.conn.prepare("PRAGMA foreign_key_check")?;
-            if stmt.query([])?.next()?.is_some() {
-                return Ok(Health::Damaged("dangling foreign key".into()));
-            }
-            // Touch every table that holds user data, forcing the pages to be
-            // read and decoded without writing anything.
-            self.conn
-                .query_row(
-                    "SELECT count(*) FROM documents d
-                       JOIN blocks b ON b.document_id = d.id",
-                    [],
-                    |r| r.get::<_, i64>(0),
-                )?;
-            return Ok(Health::IndexNeedsRebuild);
-        }
-        Ok(Health::Damaged(verdict))
+        workspace::health(&self.conn)
     }
 
     /// Convenience for callers that only ask "may I use this workspace as is?".
@@ -413,23 +378,23 @@ impl Store {
     // Settings
     // -----------------------------------------------------------------
 
-    /// Read a settings value from the `meta` table (`None` = unset).
+    /// A missing preference is distinct from a failed read.
     pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
-        let value = self
+        use rusqlite::OptionalExtension;
+        Ok(self
             .conn
-            .query_row(
-                "SELECT value FROM meta WHERE key = ?1",
-                [key],
-                |r| r.get::<_, String>(0),
-            )
-            .ok();
-        Ok(value)
+            .query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| {
+                r.get(0)
+            })
+            .optional()?)
     }
 
-    /// Upsert a settings value.
     pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        if !key.starts_with("settings.") {
+            return Err(StoreError::Conflict("expected a settings.* key"));
+        }
         self.conn.execute(
-            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+            "INSERT INTO settings(key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             rusqlite::params![key, value],
         )?;
@@ -446,12 +411,18 @@ impl Store {
         Ok(settings.clamped())
     }
 
-    /// Persist user preferences atomically: either every key lands or none does.
+    /// Only write changes to the effective preferences. Future values of
+    /// known keys must survive editing a different setting in an older build.
     pub fn save_settings(&self, settings: &Settings) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
-        for (key, value) in settings.to_pairs() {
+        let previous = self.load_settings()?.to_pairs();
+        for pair in settings.clamped().to_pairs() {
+            if previous.contains(&pair) {
+                continue;
+            }
+            let (key, value) = pair;
             tx.execute(
-                "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 rusqlite::params![key, value],
             )?;
@@ -463,7 +434,7 @@ impl Store {
     fn all_settings(&self) -> Result<Vec<(String, String)>> {
         let mut stmt = self
             .conn
-            .prepare_cached("SELECT key, value FROM meta WHERE key LIKE 'settings.%'")?;
+            .prepare_cached("SELECT key, value FROM settings WHERE key LIKE 'settings.%'")?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
         let mut out = Vec::new();
         for row in rows {
@@ -473,21 +444,57 @@ impl Store {
     }
 
     // -----------------------------------------------------------------
-    // Backups
+    // Media blobs (content-addressed store + lifecycle maintenance)
     // -----------------------------------------------------------------
 
-    /// Write a consistent snapshot of the whole database to `path`.
-    ///
-    /// Uses `VACUUM INTO` (ADR-0009): safe while the database is live in WAL
-    /// mode, and it yields one self-contained file with no `-wal`/`-shm`
-    /// siblings. `path` must not exist — refusing to overwrite is what protects
-    /// earlier backups.
-    pub fn backup_to(&self, path: &Path) -> Result<()> {
-        // `VACUUM INTO` accepts a bound parameter, so the path never needs
-        // quoting and cannot terminate the statement.
-        self.conn
-            .execute("VACUUM INTO ?1", rusqlite::params![path.to_string_lossy()])?;
+    /// Ingest binary media into the content-addressed store (deduplicated by
+    /// SHA-256) and return its metadata.
+    pub fn put_blob(&self, bytes: &[u8], mime: &str, dims: Option<(u32, u32)>) -> Result<BlobMeta> {
+        blobs::put(&self.conn, bytes, mime, dims)
+    }
+
+    /// Look up metadata for a managed blob.
+    pub fn blob_meta(&self, hash: &BlobHash) -> Result<Option<BlobMeta>> {
+        blobs::get_meta(&self.conn, hash)
+    }
+
+    /// Read and SHA-256-verify the payload of `hash` from disk.
+    pub fn read_blob(&self, hash: &BlobHash) -> Result<Vec<u8>> {
+        blobs::read_bytes(&self.conn, hash)
+    }
+
+    /// List all blob hashes referenced by a document (derived from its source).
+    pub fn document_blobs(&self, id: DocId) -> Result<Vec<BlobHash>> {
+        blobs::list_for_document(&self.conn, id)
+    }
+
+    /// Aggregate count and byte-usage statistics for managed blobs.
+    pub fn blob_stats(&self) -> Result<BlobStats> {
+        blobs::stats(&self.conn)
+    }
+
+    /// Explicit offline maintenance only. Reconcile drafts and undo first.
+    /// For a file workspace with deletion candidates, space for a complete
+    /// verified recovery image is required. The image is never auto-rotated.
+    pub fn gc_blobs(&self, grace: Duration) -> Result<BlobGcReport> {
+        blobs::gc(self, grace)
+    }
+
+    /// Rebuild `document_blobs` and `blobs.unreferenced_at` from `blocks.text`.
+    /// Safe to run at any time and idempotent.
+    pub fn rebuild_blob_refs(&self) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        blobs::rebuild_refs(&tx)?;
+        tx.commit()?;
         Ok(())
+    }
+
+    /// Check references and payload digests in one read snapshot.
+    pub fn verify_blobs(&self) -> Result<BlobVerification> {
+        let tx = self.conn.unchecked_transaction()?;
+        let result = blobs::verify(&tx)?;
+        tx.commit()?;
+        Ok(result)
     }
 }
 
@@ -501,9 +508,11 @@ mod tests {
         assert_eq!(s.health().unwrap(), Health::Healthy);
         let version: String = s
             .conn()
-            .query_row("SELECT value FROM meta WHERE key = 'schema_version'", [], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION.to_string());
     }
@@ -511,21 +520,14 @@ mod tests {
     #[test]
     fn backup_is_a_standalone_restorable_file() {
         let s = Store::open_memory().unwrap();
-        let id = s.create_document("Backup me").unwrap();
+        let id = s.create_document().unwrap();
         let mut doc = s.load_document(id).unwrap().unwrap();
         doc.blocks[0].text = "snapshot content".into();
         doc.revision += 1;
         s.save_document(&doc).unwrap();
 
-        let path = std::env::temp_dir().join(format!(
-            "terse-backup-{}-{}.sqlite",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = std::fs::remove_file(&path);
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("snapshot.sqlite");
         s.backup_to(&path).unwrap();
         // Existing destinations are never overwritten.
         assert!(s.backup_to(&path).is_err());
@@ -534,10 +536,39 @@ mod tests {
         let doc = restored.load_document(id).unwrap().unwrap();
         assert_eq!(doc.blocks[0].text, "snapshot content");
         // The title is derived from source on save, so the body is the title.
-        assert_eq!(restored.list_documents().unwrap()[0].title, "snapshot content");
+        assert_eq!(
+            restored.list_documents().unwrap()[0].title,
+            "snapshot content"
+        );
         assert_eq!(restored.health().unwrap(), Health::Healthy);
-        drop(restored);
-        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn unrelated_preferences_preserve_future_values_and_roll_back_together() {
+        let s = Store::open_memory().unwrap();
+        s.set_setting("settings.theme_mode", "future-mode").unwrap();
+        s.set_setting("settings.future", "opaque").unwrap();
+        let mut prefs = s.load_settings().unwrap();
+        prefs.font_size = 22.0;
+        s.save_settings(&prefs).unwrap();
+        assert_eq!(
+            s.get_setting("settings.theme_mode").unwrap().as_deref(),
+            Some("future-mode")
+        );
+        assert_eq!(
+            s.get_setting("settings.future").unwrap().as_deref(),
+            Some("opaque")
+        );
+        s.conn().execute_batch("CREATE TRIGGER fail_font_size BEFORE INSERT ON settings
+            WHEN NEW.key = 'settings.font_size' BEGIN SELECT RAISE(ABORT, 'failed preference'); END;").unwrap();
+        prefs.theme_mode = ThemeMode::Dark;
+        prefs.font_size = 24.0;
+        assert!(s.save_settings(&prefs).is_err());
+        assert_eq!(
+            s.get_setting("settings.theme_mode").unwrap().as_deref(),
+            Some("future-mode")
+        );
+        assert_eq!(s.load_settings().unwrap().font_size, 22.0);
     }
 
     #[test]
@@ -548,6 +579,7 @@ mod tests {
         let settings = Settings {
             theme_mode: ThemeMode::Dark,
             font_size: 21.0,
+            ..Settings::default()
         };
         s.save_settings(&settings).unwrap();
         assert_eq!(s.load_settings().unwrap(), settings);
@@ -570,7 +602,7 @@ mod tests {
     #[test]
     fn reindex_repairs_a_deleted_index() {
         let s = Store::open_memory().unwrap();
-        let id = s.create_document("note").unwrap();
+        let id = s.create_document().unwrap();
         let mut doc = s.load_document(id).unwrap().unwrap();
         doc.blocks[0].text = "zebra".into();
         doc.revision += 1;
@@ -596,13 +628,21 @@ mod tests {
     #[test]
     fn cjk_substrings_are_findable() {
         let s = Store::open_memory().unwrap();
-        let id = s.create_document("").unwrap();
+        let id = s.create_document().unwrap();
         let mut doc = s.load_document(id).unwrap().unwrap();
         doc.blocks[0].text = "持久化设计是本地优先架构的核心".into();
         doc.revision += 1;
         s.save_document(&doc).unwrap();
 
-        for q in ["持久化", "设计", "持久化设计", "本地优先", "架构", "核心", "心"] {
+        for q in [
+            "持久化",
+            "设计",
+            "持久化设计",
+            "本地优先",
+            "架构",
+            "核心",
+            "心",
+        ] {
             assert_eq!(s.search(q).unwrap().len(), 1, "query {q:?} must match");
         }
         assert!(s.search("不存在的词").unwrap().is_empty());
@@ -611,7 +651,7 @@ mod tests {
     #[test]
     fn prefix_search_matches_while_typing() {
         let s = Store::open_memory().unwrap();
-        let id = s.create_document("").unwrap();
+        let id = s.create_document().unwrap();
         let mut doc = s.load_document(id).unwrap().unwrap();
         doc.blocks[0].text = "persistence matters".into();
         doc.revision += 1;
@@ -625,15 +665,27 @@ mod tests {
     #[test]
     fn search_survives_hostile_input() {
         let s = Store::open_memory().unwrap();
-        let id = s.create_document("Rust notes").unwrap();
+        let id = s.create_document().unwrap();
         let mut doc = s.load_document(id).unwrap().unwrap();
         doc.blocks[0].text = "ownership and borrowing".into();
         doc.revision += 1;
         s.save_document(&doc).unwrap();
 
         for q in [
-            "\"", "(", ")", "*", "AND", "OR", "NOT", "-", "-ownership",
-            "NEAR(ownership, borrowing)", "ownership OR", "col: value", "", "   ",
+            "\"",
+            "(",
+            ")",
+            "*",
+            "AND",
+            "OR",
+            "NOT",
+            "-",
+            "-ownership",
+            "NEAR(ownership, borrowing)",
+            "ownership OR",
+            "col: value",
+            "",
+            "   ",
         ] {
             assert!(s.search(q).is_ok(), "hostile query {q:?} must not error");
         }

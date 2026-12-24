@@ -12,6 +12,8 @@ Authoritative guides for building, testing, and maintaining Terse.
 ## Architecture & Contracts
 
 - [System Invariants](invariants.md) — load-bearing invariants across editor, layout, rendering, and SQLite persistence.
+- [Persistence checks and recovery drill](persistence-guardrails.md) — fixture history, failure cases, CI and release evidence.
+- [Persistence architecture review (中文)](persistence-review.zh-CN.md) — v7 decisions, compatibility tests, release criteria and the original v6 findings.
 - [ADR Index](../adr/index.md) — architecture decision records.
 
 ## Verification Quick Reference
@@ -23,12 +25,12 @@ python3 -B scripts/dev.py doctor
 # Run Python unit tests for the dual-worktree workflow and pre-commit hook
 python3 -B -m unittest discover -s scripts/tests -t scripts -v
 
-# Headless fast-track tests (no GPU / C libraries required)
-cargo test --locked -p terse-editor -p terse-store
+# Headless core tests (C compiler for SQLite, no GPU required)
+python3 -B scripts/check_persistence.py
 
 # Full workspace check and test with matching Optics environment
 ./scripts/with-optics.sh cargo check --locked --workspace
-./scripts/with-optics.sh cargo test --locked --workspace
+./scripts/with-optics.sh python3 -B scripts/check_persistence.py --full
 
 # Lint and formatting
 cargo fmt --all -- --check

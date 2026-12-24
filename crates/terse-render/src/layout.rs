@@ -44,6 +44,153 @@ pub struct WrappedLine {
 /// Empty input returns a single empty line `[0, 0)` so editor callers can
 /// always position a caret.
 pub fn wrap_paragraph(text: &Text, input: &str, style: &Style, max_width: f32) -> Vec<WrappedLine> {
+    wrap_styled(text, input, style, max_width, &[])
+}
+
+/// Geometry of one style run clipped to a visual line. All offsets refer
+/// to the projected paragraph, including the runs on continuation lines.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LineRun {
+    pub style_index: usize,
+    pub bytes: std::ops::Range<usize>,
+    pub x: f32,
+    pub metrics: Metrics,
+}
+
+/// A retained line box, relative to the paragraph's content origin.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VisualLine {
+    pub lo: usize,
+    pub hi: usize,
+    pub top: f32,
+    pub height: f32,
+    pub baseline: f32,
+    pub pieces: Vec<LineRun>,
+}
+
+/// Optics returns ink ranges suitable for labels. Editing also needs the
+/// spaces between them, whitespace-only lines and the line after a final LF.
+/// Keep its Unicode break choices but never split a grapheme.
+pub fn wrap_editable(
+    text: &Text,
+    input: &str,
+    style: &Style,
+    max_width: f32,
+    runs: &[(usize, Style)],
+    line_height: f32,
+) -> Vec<VisualLine> {
+    use unicode_segmentation::UnicodeSegmentation;
+    let fallback = [(input.len(), *style)];
+    // A malformed partition must never reach the native API or slice UTF-8.
+    let valid = runs.last().is_some_and(|r| r.0 == input.len())
+        && runs.iter().all(|r| r.0 > 0 && input.is_char_boundary(r.0))
+        && runs.windows(2).all(|pair| pair[0].0 < pair[1].0);
+    let runs = if !valid && !input.is_empty() {
+        &fallback[..]
+    } else {
+        runs
+    };
+    let hints = wrap_styled(text, input, style, max_width, runs);
+    let mut starts = hints.iter().map(|l| l.lo).peekable();
+    let mut lines = Vec::with_capacity(hints.len());
+    let mut lo = 0;
+    let mut seen_ink = false;
+    let mut top = 0.0;
+    let mut emit = |mut lo: usize, hi: usize| {
+        // The shaper trims indentation and spaces when it wraps. A long
+        // whitespace run can therefore exceed even the viewport. Split it
+        // with the same grapheme boundaries used by keyboard navigation.
+        loop {
+            let mut pieces = Vec::new();
+            let (mut x, mut asc, mut desc) = (0.0f32, 0.0f32, 0.0f32);
+            let mut at = lo;
+            let first = runs.partition_point(|(end, _)| *end <= lo);
+            for (index, (end, st)) in runs.iter().enumerate().skip(first) {
+                if at >= hi {
+                    break;
+                }
+                let mut next = hi.min(*end);
+                let mut metrics = text.measure(&input[at..next], st);
+                let budget = max_width - x;
+                if metrics.width > budget + style.size_px * 0.5 && max_width > 0.0 {
+                    let segment = &input[at..next];
+                    let mut fit = 0;
+                    for (i, g) in segment.grapheme_indices(true) {
+                        let end = i + g.len();
+                        if text.measure(&segment[..end], st).width > budget && (fit > 0 || at > lo)
+                        {
+                            break;
+                        }
+                        fit = end;
+                    }
+                    if fit == 0 {
+                        break;
+                    }
+                    next = at + fit;
+                    metrics = text.measure(&input[at..next], st);
+                }
+                pieces.push(LineRun {
+                    style_index: index,
+                    bytes: at..next,
+                    x,
+                    metrics,
+                });
+                x += metrics.width;
+                asc = asc.max(metrics.baseline);
+                desc = desc.max(metrics.height - metrics.baseline);
+                at = next;
+                if next < *end {
+                    break;
+                }
+            }
+            let height = line_height.max(asc + desc);
+            lines.push(VisualLine {
+                lo,
+                hi: at,
+                top,
+                height,
+                baseline: asc + (height - asc - desc) * 0.5,
+                pieces,
+            });
+            top += height;
+            if at >= hi || at == lo {
+                break;
+            }
+            lo = at;
+        }
+    };
+    for (at, g) in input.grapheme_indices(true) {
+        while starts.next_if(|&i| i <= at).is_some() {
+            if seen_ink && at > lo {
+                emit(lo, at);
+                lo = at;
+                seen_ink = false;
+            }
+        }
+        if matches!(
+            g,
+            "\n" | "\r" | "\r\n" | "\u{000b}" | "\u{000c}" | "\u{0085}" | "\u{2028}" | "\u{2029}"
+        ) {
+            emit(lo, at);
+            lo = at + g.len();
+            seen_ink = false;
+        } else if !g.trim().is_empty() {
+            seen_ink = true;
+        }
+    }
+    emit(lo, input.len());
+    lines
+}
+
+/// Partition the paragraph at UTF-8 byte ends. Each run carries the exact
+/// face, weight and size used for recording and caret measurement.
+fn wrap_styled(
+    text: &Text,
+    input: &str,
+    style: &Style,
+    max_width: f32,
+    runs: &[(usize, Style)],
+) -> Vec<WrappedLine> {
     if input.is_empty() {
         return vec![WrappedLine {
             lo: 0,
@@ -52,13 +199,21 @@ pub fn wrap_paragraph(text: &Text, input: &str, style: &Style, max_width: f32) -
         }];
     }
 
-    let raw_style = optics_text::sys::optics_text_style {
+    let raw = |style: &Style| optics_text::sys::optics_text_style {
         size_px: style.size_px,
         weight: style.weight,
         color: style.color,
         family: style.family,
         italic: style.italic,
     };
+    let raw_style = raw(style);
+    let spans: Vec<_> = runs
+        .iter()
+        .map(|(end, st)| optics_text::sys::optics_text_span {
+            byte_end: *end,
+            style: raw(st),
+        })
+        .collect();
     let budget = if max_width.is_finite() && max_width > 0.0 {
         max_width
     } else {
@@ -74,8 +229,12 @@ pub fn wrap_paragraph(text: &Text, input: &str, style: &Style, max_width: f32) -
         align: optics_text::sys::optics_text_align::OPTICS_TEXT_ALIGN_START,
         max_lines: 0,
         overflow: optics_text::sys::optics_text_overflow::OPTICS_TEXT_OVERFLOW_CLIP,
-        spans: std::ptr::null(),
-        span_count: 0,
+        spans: if spans.is_empty() {
+            std::ptr::null()
+        } else {
+            spans.as_ptr()
+        },
+        span_count: spans.len() as u32,
     };
 
     const STACK_CAP: usize = 32;
@@ -806,6 +965,25 @@ mod tests {
 
     fn style() -> Style {
         Style::new(17.0, 0xFFFFFFFF)
+    }
+
+    #[test]
+    fn editable_lines_preserve_whitespace_and_final_empty_lines() {
+        let text = Text::measure_only().unwrap();
+        let style = Style::new(17., 0xFFFFFFFF);
+        let input = "   leading\n                               \n\nend  \n";
+        let lines = wrap_editable(&text, input, &style, 70., &[], 26.);
+        assert_eq!(lines.last().unwrap().lo, input.len());
+        let mut restored = String::new();
+        for line in &lines {
+            if restored.len() < line.lo {
+                restored.push('\n');
+            }
+            assert_eq!(restored.len(), line.lo);
+            restored.push_str(&input[line.lo..line.hi]);
+            assert!(line.pieces.iter().all(|p| p.x + p.metrics.width <= 80.));
+        }
+        assert_eq!(restored, input);
     }
 
     #[test]

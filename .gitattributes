@@ -1,0 +1,2 @@
+# Frozen SQLite fixtures compare byte-for-byte on every platform.
+crates/terse-store/tests/fixtures/*.sql text eol=lf

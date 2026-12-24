@@ -1,11 +1,11 @@
-//! Block-tier structure derivation (ADR-0022).
+//! Block-tier structure derivation.
 //!
 //! A block is exactly its source text: indentation, marker, content and any
 //! closing fence all live as ordinary bytes. [`shape`] is the block-tier
 //! counterpart of [`crate::span::scan`] — a pure function of the text that
 //! reports the structure the bytes currently spell out.
 //!
-//! This is the same algebra as the inline tier (ADR-0021), one level up:
+//! This is the same algebra as the inline tier, one level up:
 //!
 //! | tier | scan | structure | integrity |
 //! |---|---|---|---|
@@ -37,8 +37,8 @@ pub struct BlockShape {
     pub content: Range<usize>,
     /// A fenced container's closing fence, when present.
     pub close: Option<Range<usize>>,
-    /// A fence's info string — the language, verbatim (ADR-0022
-    /// `[INV-BLOCK-08]`). Empty for fences without one.
+    /// A fence's info string — the language, verbatim
+    /// (`[INV-BLOCK-08]`). Empty for fences without one.
     pub info: Range<usize>,
     /// True for fenced containers (code), whose content is never inline-scanned.
     pub literal: bool,
@@ -76,7 +76,7 @@ impl BlockShape {
     }
 
     /// The block's **head**: leading whitespace plus marker, as one range
-    /// anchored at the block start (ADR-0022, ADR-0024).
+    /// anchored at the block start.
     ///
     /// The head is the block-tier atom — it is touched, revealed, concealed and
     /// scaffolded by exactly the rules an inline delimiter pair obeys. For a
@@ -122,7 +122,7 @@ impl BlockShape {
 
     /// An ordered item's numeral **exactly as the source spells it** — digits and
     /// the punctuation that follows them (`1.`, `1)`, `007.`) — or `None` for any
-    /// other kind (ADR-0024 `[INV-BLOCK-10]`).
+    /// other kind (`[INV-BLOCK-10]`).
     ///
     /// The numeral is not a property the view may invent: it is text the user
     /// typed, copied and can delete. Returning only the digits would let a
@@ -144,7 +144,7 @@ impl BlockShape {
     }
 
     /// Where the **content flow** starts: the first byte a view lays out as
-    /// text (ADR-0024).
+    /// text.
     ///
     /// For a structured block that is [`Self::content`] — the marker owns the
     /// bytes before it. For a marker-less paragraph the leading whitespace is
@@ -168,7 +168,7 @@ impl BlockShape {
 /// as everywhere else in the crate (display quantisation is a view concern).
 const INDENT_UNIT: usize = 2;
 
-/// Derive the structure of `text` (ADR-0022 `[INV-BLOCK-02]`).
+/// Derive the structure of `text` (`[INV-BLOCK-02]`).
 ///
 /// A block is a fenced container when its first line opens a fence with three
 /// or more backticks or tildes: then every byte after the opening line belongs
@@ -326,7 +326,12 @@ fn line_marker(rest: &str) -> Option<(usize, BlockKind)> {
         if (1..=BlockKind::MAX_HEADING as usize).contains(&hashes)
             && (bytes.get(hashes) == Some(&b' ') || bytes.get(hashes) == Some(&b'\t'))
         {
-            return Some((hashes + 1, BlockKind::Heading { level: hashes as u8 }));
+            return Some((
+                hashes + 1,
+                BlockKind::Heading {
+                    level: hashes as u8,
+                },
+            ));
         }
         return None;
     }
@@ -376,9 +381,15 @@ fn line_marker(rest: &str) -> Option<(usize, BlockKind)> {
     }
 
     // Unordered list or task list: `- `, `* `, `+ `
-    if matches!(bytes[0], b'-' | b'*' | b'+') && (bytes.get(1) == Some(&b' ') || bytes.get(1) == Some(&b'\t')) {
+    if matches!(bytes[0], b'-' | b'*' | b'+')
+        && (bytes.get(1) == Some(&b' ') || bytes.get(1) == Some(&b'\t'))
+    {
         // Check task checkbox: `[ ] `, `[x] `, `[X] `
-        if rest.len() >= 6 && bytes[2] == b'[' && bytes[4] == b']' && (bytes[5] == b' ' || bytes[5] == b'\t') {
+        if rest.len() >= 6
+            && bytes[2] == b'['
+            && bytes[4] == b']'
+            && (bytes[5] == b' ' || bytes[5] == b'\t')
+        {
             match bytes[3] {
                 b' ' => return Some((6, BlockKind::Task { done: false })),
                 b'x' | b'X' => return Some((6, BlockKind::Task { done: true })),

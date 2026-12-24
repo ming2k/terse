@@ -7,20 +7,24 @@ How to build and run Terse for development.
 | Requirement | Notes |
 |-------------|-------|
 | Rust toolchain | `rustc` and `cargo`, edition 2024 (1.85+) |
-| Optics `v0.0.108` | `scripts/with-optics.sh` installs the locked native release in a private cache. Cross-repository development uses a sibling checkout at `../optics`. |
+| Optics `v0.0.122` | `scripts/with-optics.sh` installs the locked native release in a private cache. Cross-repository development uses a sibling checkout at `../optics`. |
 | Git, Python 3.11+ and `readelf` | `scripts/dev.py` and `scripts/check-optics-link.sh` verify the resolved Cargo graph and resulting ELF linkage |
-| Meson, Ninja, `pkg-config` and C compiler | To compile the Optics native C libraries |
+| Meson 1.8+, Ninja, `pkg-config` and a C23 compiler | To compile the Optics native C libraries |
 | Vulkan 1.3 runtime & loader | `libvulkan-dev`, `mesa-vulkan-drivers` |
 | Typography libraries | `libfreetype-dev`, `libharfbuzz-dev`, `libfontconfig1-dev`, `libfribidi-dev` |
 | Windowing libraries | `libwayland-dev`, `wayland-protocols`, `libxkbcommon-dev`, `libx11-dev` |
-| SQLite 3 | Bundled via `rusqlite` feature |
+| SQLite 3 | The bundled `rusqlite` build requires a C compiler even for core tests |
+| `slangc` and `spirv-val` | Required when building native Optics shaders |
+| CJK font | Used by desktop text layout tests |
 
-On Debian/Ubuntu:
+For Debian or Ubuntu, install the native dependencies below. Check the
+compiler and Meson versions and install `slangc` separately. See the
+[Linux CI setup](../../.github/workflows/persistence.yml) for pinned versions.
 
 ```bash
 sudo apt-get update
 sudo apt-get install -y \
-  build-essential clang meson ninja-build pkg-config \
+  build-essential clang meson ninja-build pkg-config spirv-tools fonts-noto-cjk \
   libvulkan-dev mesa-vulkan-drivers \
   libfreetype-dev libharfbuzz-dev libfontconfig1-dev libfribidi-dev \
   libwayland-dev libxkbcommon-dev wayland-protocols \
@@ -35,15 +39,15 @@ Terse development splits into three modes:
 
 | Mode | Who It's For | Setup |
 | :--- | :--- | :--- |
-| **Headless Fast-Track** | Working on domain logic, markdown IO, projection, or SQLite schema. | Needs only the Rust toolchain — no C compiler or GPU stack.<br>`cargo test --locked -p terse-editor -p terse-store` |
-| **Canonical Workflow** (`main`) | Contributing to Terse only against the pinned Optics release. | `./scripts/with-optics.sh` prepares the pinned Optics `v0.0.108` static archives in a private cache, or use system-installed Optics libraries. |
+| **Headless Fast-Track** | Working on domain logic, markdown IO, projection, or SQLite schema. | Requires Rust, Git, Python 3.11+ and a C compiler for bundled SQLite.<br>`python3 -B scripts/check_persistence.py` |
+| **Canonical Workflow** (`main`) | Contributing to Terse only against the pinned Optics release. | `./scripts/with-optics.sh` prepares the pinned Optics `v0.0.122` static archives in a private cache, or use system-installed Optics libraries. |
 | **Local Workflow** (`local`) | Maintaining Terse and Optics together. | Isolate the sibling `../optics` patch, worktree-local `Cargo.lock`, and `target/` in a linked `../terse-local` worktree. See [Local Worktree](local-worktree.md). |
 
 ### How Canonical and Local Workflows Differ
 
 | Concern | Canonical (`main`) | Local (`local`) |
 |---------|--------------------|-----------------|
-| Rust bindings | Locked Optics `v0.0.108` Git source (`features = ["static"]`) | `[patch]` entries for `../optics/crates/*` |
+| Rust bindings | Locked Optics `v0.0.122` Git source (`features = ["static"]`) | `[patch]` entries for `../optics/crates/*` |
 | Native linkage | Static `liboptics_*.a` archives by default (override with `OPTICS_DYNAMIC=1`) | Shared `liboptics_*.so` from `../optics/build` via `[env] OPTICS_DYNAMIC = "1"` + `-rpath` |
 | `.cargo/config.toml` | Absent | Ignored copy of `.cargo/optics-local.toml` |
 | `Cargo.lock` | Canonical and committed | Worktree-local and excluded from commits |
@@ -82,13 +86,14 @@ Verify the patched graph and run the workspace checks:
 ```bash
 python3 -B scripts/dev.py doctor
 ./scripts/with-optics.sh cargo check --locked --workspace
-./scripts/with-optics.sh cargo test --locked --workspace
+./scripts/with-optics.sh python3 -B scripts/check_persistence.py --full
 ```
 
 Run Terse against an isolated scratch workspace:
 
 ```bash
-./scripts/with-optics.sh cargo run --locked --bin terse -- --db /tmp/scratch.sqlite
+scratch=$(mktemp -d) &&
+  ./scripts/with-optics.sh cargo run --locked --bin terse -- --db "$scratch/workspace.sqlite"
 ```
 
 Follow [Local Worktree](local-worktree.md) for daily commits, rebases, release
@@ -103,8 +108,9 @@ You do **not** need a sibling `../optics` checkout. From `main`:
 ```bash
 python3 -B scripts/dev.py setup
 ./scripts/with-optics.sh cargo check --locked --workspace
-./scripts/with-optics.sh cargo test --locked --workspace
-./scripts/with-optics.sh cargo run --locked --bin terse -- --db /tmp/scratch.sqlite
+./scripts/with-optics.sh python3 -B scripts/check_persistence.py --full
+scratch=$(mktemp -d) &&
+  ./scripts/with-optics.sh cargo run --locked --bin terse -- --db "$scratch/workspace.sqlite"
 ```
 
 `scripts/with-optics.sh` clones the exact Optics tag and commit pinned by
@@ -116,5 +122,6 @@ require a warm cache.
 To run software Vulkan in headless environments or VMs:
 
 ```bash
-LIBGL_ALWAYS_SOFTWARE=1 ./scripts/with-optics.sh cargo run --locked --bin terse -- --db /tmp/scratch.sqlite
+scratch=$(mktemp -d) &&
+  LIBGL_ALWAYS_SOFTWARE=1 ./scripts/with-optics.sh cargo run --locked --bin terse -- --db "$scratch/workspace.sqlite"
 ```

@@ -1,4 +1,4 @@
-//! Terse headless editor engine (ADR-0016, ADR-0021).
+//! Terse headless editor engine.
 //!
 //! A document is an ordered list of [`Block`]s, each with a stable `BlockId`
 //! and its **source text**. Inline formatting lives *in the text*: delimiters

@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/ming2k/terse"
@@ -30,11 +30,11 @@ rust-version = "1.85"
 # `Cargo.lock` out of commits; the primary `main` worktree owns the canonical
 # lockfile. See `docs/dev/local-worktree.md`.
 [workspace.dependencies]
-optics-app = { git = "https://github.com/ming2k/optics", tag = "v0.0.108", features = ["static"] }
-optics-window = { git = "https://github.com/ming2k/optics", tag = "v0.0.108", features = ["static"] }
-optics-ui = { git = "https://github.com/ming2k/optics", tag = "v0.0.108", features = ["static"] }
-optics-gfx = { git = "https://github.com/ming2k/optics", tag = "v0.0.108", features = ["static"] }
-optics-text = { git = "https://github.com/ming2k/optics", tag = "v0.0.108", features = ["static"] }
+optics-app = { git = "https://github.com/ming2k/optics", tag = "v0.0.122", features = ["static"] }
+optics-window = { git = "https://github.com/ming2k/optics", tag = "v0.0.122", features = ["static"] }
+optics-ui = { git = "https://github.com/ming2k/optics", tag = "v0.0.122", features = ["static"] }
+optics-gfx = { git = "https://github.com/ming2k/optics", tag = "v0.0.122", features = ["static"] }
+optics-text = { git = "https://github.com/ming2k/optics", tag = "v0.0.122", features = ["static"] }
 
 terse-editor = { path = "crates/terse-editor" }
 terse-store = { path = "crates/terse-store" }
@@ -43,21 +43,27 @@ terse-render = { path = "crates/terse-render" }
 # Shared build-script plumbing (Meson-tree discovery, pkg-config probing,
 # shared-or-static selection and rpath relay) for the `-sys` crates behind the
 # Optics wrappers. Used by `terse-app` / `terse-render` build scripts.
-optics-build = { git = "https://github.com/ming2k/optics", tag = "v0.0.108" }
+optics-build = { git = "https://github.com/ming2k/optics", tag = "v0.0.122" }
 
-rusqlite = { version = "0.31", features = ["bundled"] }
+rusqlite = { version = "0.40.2", features = ["bundled", "backup", "fallible_uint"] }
+sha2 = "0.10.9"
+tempfile = "3.27"
 log = "0.4"
 env_logger = "0.11"
 directories = "5"
-# Cross-platform advisory file locking (single-instance guard over the
+# Cross-platform advisory file locking (single writer for the
 # workspace). Same choice wisp made for its store lock.
 fs2 = "0.4"
 unicode-segmentation = "1"
+# Pure-Rust raster image decoders for asynchronous inline preview rendering
+# (ADR-0006). The store treats media as opaque bytes.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 
 # Release profile: small, fast-starting binary (mirrors wisp's choices).
 [profile.release]
 lto = "fat"
 codegen-units = 1
-strip = "symbols"
+# Keep symbols for scripts/check-optics-link.sh to verify the embedded stack.
+strip = "debuginfo"
 debug = "line-tables-only"
 panic = "abort"

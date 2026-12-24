@@ -32,12 +32,12 @@ pub enum StoreError {
     /// Another connection holds the write lock past the busy timeout.
     Busy,
 
+    /// The filesystem or SQLite page budget is exhausted.
+    DiskFull,
+
     /// The file was written by a newer build. Refusing is the only safe answer;
     /// the data is intact and must not be touched.
-    SchemaTooNew {
-        found: i64,
-        supported: i64,
-    },
+    SchemaTooNew { found: i64, supported: i64 },
 
     /// Tables exist but the schema version marker does not. The database's
     /// shape cannot be trusted, so migration must not guess.
@@ -55,6 +55,10 @@ pub enum StoreError {
 
     /// A block row referenced a document or parent that does not exist.
     ForeignKey,
+
+    /// A managed media blob on disk failed its length or SHA-256 integrity
+    /// check. Localised to one asset — never triggers workspace quarantine.
+    BlobCorrupt { hash: String, why: String },
 }
 
 impl StoreError {
@@ -80,6 +84,7 @@ impl StoreError {
                 let text = msg.clone().unwrap_or_default();
                 match code.code {
                     ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked => StoreError::Busy,
+                    ErrorCode::DiskFull => StoreError::DiskFull,
                     ErrorCode::ReadOnly => StoreError::ReadOnly,
                     ErrorCode::NotADatabase | ErrorCode::CannotOpen => {
                         StoreError::Unavailable(text)
@@ -101,19 +106,23 @@ impl fmt::Display for StoreError {
         match self {
             StoreError::Sqlite(e) => write!(f, "sqlite: {e}"),
             StoreError::Unavailable(why) => write!(f, "database unavailable: {why}"),
+            StoreError::DiskFull => write!(f, "storage is full. Free space before retrying"),
             StoreError::ReadOnly => write!(f, "database is read-only"),
-            StoreError::Busy => write!(f, "database is locked by another process"),
+            StoreError::Busy => write!(f, "database is locked by another writer"),
             StoreError::SchemaTooNew { found, supported } => write!(
                 f,
                 "database schema v{found} is newer than this build supports (v{supported})"
             ),
             StoreError::SchemaUnrecognised => {
-                write!(f, "database has tables but no schema version marker")
+                write!(f, "unrecognised workspace structure or version metadata")
             }
             StoreError::Corrupt(why) => write!(f, "database is corrupt: {why}"),
             StoreError::NotFound => write!(f, "row not found"),
             StoreError::Conflict(why) => write!(f, "{why}"),
             StoreError::ForeignKey => write!(f, "foreign-key constraint violated"),
+            StoreError::BlobCorrupt { hash, why } => {
+                write!(f, "blob {hash} is corrupt: {why}")
+            }
         }
     }
 }
@@ -158,6 +167,10 @@ mod tests {
             StoreError::NotFound,
             StoreError::Conflict("nope"),
             StoreError::ForeignKey,
+            StoreError::BlobCorrupt {
+                hash: "0".repeat(64),
+                why: "digest mismatch".into(),
+            },
         ] {
             assert!(!e.is_corruption(), "{e} must not be treated as corruption");
         }
@@ -175,6 +188,10 @@ mod tests {
             StoreError::ReadOnly
         ));
         assert!(matches!(StoreError::from_sqlite(mk(5)), StoreError::Busy));
+        assert!(matches!(
+            StoreError::from_sqlite(mk(13)),
+            StoreError::DiskFull
+        ));
         assert!(matches!(
             StoreError::from_sqlite(mk(26)),
             StoreError::Unavailable(_)

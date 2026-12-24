@@ -1,5 +1,5 @@
 ---
-id: ADR-0029
+id: ADR-0003
 title: "Synchronize with Optics v0.0.99: runtime DevTools replace the developer inspector"
 status: accepted
 date: 2026-12-05
@@ -8,13 +8,13 @@ superseded_by: null
 negative_knowledge: true
 ---
 
-# ADR-0029: Synchronize with Optics v0.0.99: runtime DevTools replace the developer inspector
+# ADR-0003: Synchronize with Optics v0.0.99: runtime DevTools replace the developer inspector
 
 - Status: Accepted
 - Date: 2026-12-05
 - Deciders: Terse Architecture Working Group
 - Consulted: App shell, Documentation
-- Amends: [ADR-0027](0027-synchronize-with-optics-v0-0-91-per-context-icons-and-rrect.md)
+- Amends: [ADR-0001](0001-synchronize-with-optics-v0-0-91-per-context-icons-and-rrect.md)
 - Extends: Optics ADR-0195 (runtime DevTools architecture and gating),
   Optics ADR-0196 (a field is one widget and themes are literal),
   Optics ADR-0197 (shader support contract), Optics ADR-0198 (retained state
@@ -26,7 +26,7 @@ negative_knowledge: true
 
 `../optics` moved from the pinned `v0.0.91` bindings to `v0.0.99` across eight
 releases (`v0.0.92`…`v0.0.99`). As in
-[ADR-0027](0027-synchronize-with-optics-v0-0-91-per-context-icons-and-rrect.md),
+[ADR-0001](0001-synchronize-with-optics-v0-0-91-per-context-icons-and-rrect.md),
 there is no compatibility shim on either side: Optics is pre-1.0 and treats
 every release as a clean break, with the full version carried in the `SONAME`.
 Because linked worktrees patch the crates to `../optics/crates/*`, the *actual*
@@ -204,4 +204,4 @@ The only source break was (1).
   [Optics ADR-0199](../../../optics/docs/adr/0199-shader-contract-completion-vertex-output-and-layout-ties.md)
 - Local Optics development: [docs/dev/local-worktree.md](../dev/local-worktree.md)
 - Keyboard shortcuts: [docs/reference/keyboard-shortcuts.md](../reference/keyboard-shortcuts.md)
-- ADR index: [ADR README](README.md)
+- ADR index: [ADR Index](index.md)

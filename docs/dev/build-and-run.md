@@ -35,8 +35,8 @@ on `local`):
 # Release build
 ./scripts/with-optics.sh cargo build --locked --release --bin terse
 
-# Verify Optics link mode on a built binary
-./scripts/check-optics-link.sh target/release/terse
+# Canonical release builds must embed Optics and retain the symbol evidence.
+./scripts/check-optics-link.sh --expect static target/release/terse
 ```
 
 ---
@@ -52,7 +52,8 @@ on `local`):
 Run with an explicit scratch path:
 
 ```bash
-cargo run --bin terse -- --db /tmp/terse-test.sqlite
+scratch=$(mktemp -d) &&
+  cargo run --bin terse -- --db "$scratch/workspace.sqlite"
 ```
 
 ---
@@ -61,18 +62,19 @@ cargo run --bin terse -- --db /tmp/terse-test.sqlite
 
 Terse supports multiple verification tiers depending on whether native graphics libraries are available:
 
-### A. Headless Fast Track (Zero C / GPU Dependencies)
+### A. Headless editor and store tests
 
-Runs pure data model, state machine, grapheme editor, and SQLite migration tests in sub-second time:
+The [persistence checks](persistence-guardrails.md) need Rust, Git, Python
+3.11+ and a C compiler for SQLite. No graphics stack is required.
 
 ```bash
-cargo test -p terse-editor -p terse-store
+python3 -B scripts/check_persistence.py
 ```
 
 ### B. Full Workspace Test Suite (Requires Compiled Optics Stack)
 
 ```bash
-cargo test --workspace
+./scripts/with-optics.sh python3 -B scripts/check_persistence.py --full
 ```
 
 ### C. Headless Vulkan for CI / Container Environments
@@ -80,7 +82,7 @@ cargo test --workspace
 When running in headless container environments without a physical display:
 
 ```bash
-LIBGL_ALWAYS_SOFTWARE=1 cargo test --workspace
+LIBGL_ALWAYS_SOFTWARE=1 ./scripts/with-optics.sh python3 -B scripts/check_persistence.py --full
 ```
 
 ### D. Formatting & Clippy Linting
@@ -96,8 +98,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 ### Developer DevTools (debug builds)
 
-A debug build requests `DevtoolsMode::On` (ADR-0029), so the in-process runtime
-DevTools shipped by `liboptics_ui` / `liboptics_app` (ADR-0195) are available:
+A debug build requests `DevtoolsMode::On` (ADR-0003), so the in-process runtime
+DevTools shipped by `liboptics_ui` / `liboptics_app` (Optics ADR-0195) are available:
 
 - Toggle with **`Ctrl+Shift+I`** (**`Cmd+Option+I`** on macOS). The shortcut is
   owned by `liboptics_app` and stripped before `build` runs.
@@ -113,5 +115,5 @@ disabled (`OPTICS_DEVTOOLS_ENABLED == 0`); the call is then a zero-cost no-op.
 
 ### Startup and storage
 
-- **Database Locks**: If a previous run crashed while holding a write transaction on SQLite, ensure the WAL file (`/tmp/terse-test.sqlite-wal`) is checkpointed or remove `/tmp/terse-test.sqlite*`.
+- **Database locks**. Close any other writer, check permissions and preserve all SQLite sidecars. For a fresh scratch run, choose a new filename. Follow the [recovery guide](../how-to/configure-settings-and-database.md) for existing data.
 - **Display Server**: Terse is a Wayland-native application powered by Optics. Ensure `$WAYLAND_DISPLAY` is set or run inside an active Wayland session.

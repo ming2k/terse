@@ -6,9 +6,44 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.1] — 2026-12-24
+
+### Upgrade notes
+
+Before opening a v1–v6 workspace, close older clients and save a separate
+copy of the directory including SQLite sidecars and v6 media. Opening a legacy
+file upgrades it to v7. Keep the rollback image with its original attachments.
+See the [recovery guide](docs/how-to/configure-settings-and-database.md).
+
 ### Changed
 
-- **Synchronized with Optics v0.0.91 (ADR-0027)**: the workspace moved from the
+- Adopted self-contained v7 workspaces with verified media, staged upgrades,
+  per-file writer locks, WAL with FULL synchronization and independent rolling
+  snapshots. Keep external media alongside any v6 rollback images.
+- Save receipts now identify committed document versions. Stale edits conflict,
+  continuous input triggers periodic saves, and an unsuccessful final save
+  attempts to preserve the draft separately.
+- Plain Markdown paste and capture promotion retain blank lines and comments.
+  Portable export writes the current source with relative attachment paths.
+- Added `--verify-strict` for recovery checks that require every managed
+  attachment reference in notes and captures to resolve.
+- Block unsafe upgrades, exports over recovery files and implicit recreation
+  of a missing workspace with surviving backup markers. Explicit collection
+  of detached media now requires a verified pre-GC image for file workspaces.
+- Continued backing up recent text without expiring the five most recent
+  snapshots with fully resolved attachments. File lock conflicts now use
+  the platform's native lock error on Unix and Windows.
+- Simplified the workspace to a Markdown editor and a collapsible notes sidebar.
+  Search and Trash live in the sidebar. Earlier inbox entries remain in storage.
+- Updated Optics to v0.0.122 and adopted native scroll padding, dialog chrome,
+  typed icon paths and application frame requests.
+
+### Earlier development history
+
+The following notes describe intermediate builds before 0.1.1. The workspace
+format, recovery instructions and Optics version above apply to this release.
+
+- **Synchronized with Optics v0.0.91 (ADR-0001)**: the workspace moved from the
   `v0.0.87` pin to `v0.0.91` and adopted the current binding idioms; every
   retired API and compatibility alias is gone.
   - `EncoderExt::fill_rrect` / `stroke_rrect` now mirror
@@ -34,7 +69,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- **Typing lag in long notes (ADR-0028 `[INV-BLOCK-12]`)**: the editor
+- **Typing lag in long notes (ADR-0002 `[INV-BLOCK-12]`)**: the editor
   re-derived *every* block's projection and wrapped every block through the
   text shaper on each keystroke, because the layout cache was keyed on the
   document revision and a revision bump is document-wide. A keystroke in a
@@ -61,13 +96,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   dependency, and the `needless_bool` clippy warning in
   `terse_editor::span::standalone` is gone; `cargo build`, `cargo clippy
   --workspace --all-targets` and `cargo fmt --check` are clean.
-- **Demand-driven frame pacing and Wayland opaque region contract (ADR-0025 `[INV-APP-06]`, `[INV-ARCH-70]`)**:
+- **Demand-driven frame pacing and Wayland opaque region contract (`[INV-APP-06]`, `[INV-ARCH-70]`)**:
   - Eliminated infinite 60/120 Hz render loops caused by unconditional `request_animation_frame()` during idle caret blinking; replaced with a discrete phase-tracking state machine (`canvas_dirty` and `paint_mark_static`) that reduces idle client presentation from ~120 fps to 0 fps (`[INV-APP-06]`).
   - Bound `wl_surface_set_opaque_region` on top-level Wayland windows in Iris (`[INV-ARCH-70]`), switching Tessera compositor composition from expensive `SRC_OVER` framebuffer readbacks to direct `SRC` overwrite passes.
   - Fixed Lens anonymous button ID collisions where activity strip icon buttons shared an empty seed, oscillating node animation states every frame and permanently stalling quiescence.
   - Removed artificial caret-presence damage override in Lens `lens_frame_needs_repaint`.
   - In `intel_gpu_top` live telemetry under Tessera, dropped compositor `Render/3D` load during Terse idle from 49.5% to 11.4% (ambient baseline), and Terse client GPU load from 5.9% to 0.0%.
-- **Revealing a block marker no longer moves the text (ADR-0024)**: a revealed
+- **Revealing a block marker no longer moves the text**: a revealed
   marker now occupies the slot its ornament occupied, so a focused bullet swaps
   `•` for a dim `- ` inside the same box instead of keeping the gutter *and*
   laying the marker inside the content column — the "double indentation" and the
@@ -92,8 +127,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   — 36px in the test fixture. It is now viewport x, so a column means one thing
   across the document. Same root cause as the slot defect above: geometry derived
   from a block instead of from the page.
-- **Ordered-list markers are no longer synthesised (ADR-0024
-  `[INV-BLOCK-10]`)**: the gutter paints the source's own *numeral*, punctuation
+- **Ordered-list markers are no longer synthesised (`[INV-BLOCK-10]`)**: the gutter paints the source's own *numeral*, punctuation
   included (`BlockShape::ordered_numeral`: `1.`, `1)`, `007.`), and continuing a
   list is a text edit (`9. ` → `10. `, `007. ` → `008. `). Three sharp edges are
   closed with it: `1)` is no longer repunctuated to `1.`, zero padding is
@@ -108,7 +142,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- **Optics v0.0.74 synchronization and standards modernization (ADR-0023)**:
+- Headless `--create`, `--verify`, `--backup` and `--restore` commands.
+  [Recovery instructions](docs/how-to/configure-settings-and-database.md).
+
+- **Optics v0.0.74 synchronization and standards modernization**:
   - Adopt Iris lifecycle hooks (`Application::run_with_lifecycle`): deterministic setup of `TextEngine` during `StartHost` and deallocation during `StopHost` before `flux_device` destruction, eliminating use-after-free and ensuring text shaper readiness from the initial frame (`[INV-APP-02]`).
   - Adopt Lens compound popup menu pattern (`iris::popup_menu`, `iris::MenuItem`): unified note context menus across Library, Today, and Search with built-in arrow-key cycling and Escape dismissal.
   - Consolidate repository standards under `docs/dev/standards/` following the Diátaxis four-quadrant system and the public/internal audience firewall, which `docgov check` enforces as its `INV-LINT-02` rule.
@@ -121,7 +158,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     (`.github/workflows/ci.yml`). The `core` track runs fmt / clippy /
     test / doc on the headless crates across ubuntu / macos / windows;
     the `full` track builds the optics C stack with Meson and gates the
-    whole workspace with `-D warnings` (ADR-0014).
+    whole workspace with `-D warnings`.
   - Atomic, durable file writes (`terse-store::fsutil::write_atomic`,
     ported from wisp's `fsutil`): temp sibling + fsync + rename +
     parent-directory fsync. Markdown export now uses it, so a crash
@@ -136,7 +173,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     text as a single source of truth and BSD sysexits exit codes
     (0 success / 1 runtime / 2 usage), after wisp's `cli.rs`. `--db`
     allows scratch workspaces, e.g. for manual verification.
-  - User settings persisted in the workspace `meta` table (ADR-0013):
+  - User settings persisted in the workspace `meta` table:
     theme mode (light/dark/auto, Ctrl+L to toggle) and editor font size,
     with wisp's forgive-everything load semantics (missing → defaults,
     unknown ignored, values clamped).

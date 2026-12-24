@@ -4,69 +4,51 @@
 //! Layout is greedy and block-by-block (plan §10.4, §10.9). Each block wraps
 //! to the page width via `terse_render::layout`; a laid block record carries
 //! the inputs it was derived from, so a keystroke re-derives only the block it
-//! landed in and every other block is reused verbatim (ADR-0028
+//! landed in and every other block is reused verbatim (ADR-0002
 //! `[INV-BLOCK-12]`). Virtualisation (plan §10.9) is partial: we lay out the
 //! whole doc but only paint the visible viewport, because hit-testing,
 //! vertical motion and the scroll extent all need whole-document geometry. The
 //! hit-test path maps a viewport-space point back to a [`Position`] for caret
 //! placement.
-//!
-//! # Typography
-//!
-//! The metrics below follow standard references rather than taste:
-//!
-//! - **Measure** (`MEASURE_EM`): Bringhurst's 45–75 characters per line (66
-//!   optimal; *The Elements of Typographic Style* §2.1.2) and Dyson &
-//!   Kipping's ~70 CPL for screen reading map to ~40em of mixed CJK/Latin
-//!   body text (≈40 CJK or ≈70 Latin glyphs). The page column is centred.
-//! - **Leading** (`LEAD_*`): W3C CLREQ (中文排版需求) calls for line gaps of
-//!   at least 1.5× the font size for Chinese body text; common practice is
-//!   1.5–1.8. Body uses 1.6, headings a tighter 1.25 (display convention),
-//!   code 1.5. WCAG 1.4.12's ≥1.5 floor is met everywhere.
-//! - **Heading scale** (`HEADING_SCALE`): a 1.25 "major third" modular scale
-//!   (Tim Brown, *Flexible Typesetting*) over the body size, with
-//!   space-before > space-after per book-typography convention.
-//! - **Lists**: hanging indent (turnovers align with the first word) and
-//!   right-aligned ordered markers pointing at the text (LMS house style);
-//!   markers align with the *first* line of the item, not the block centre.
-//! - **Line breaking**: stays greedy with CJK kinsoku (禁则) from
-//!   `terse_render::layout` over the optics-text shaper — the right call for an
-//!   interactive editor;
-//!   Knuth–Plass total-fit is reserved for a future print/export view
-//!   (plan §10.4).
 
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::ops::Range;
 use std::time::Instant;
 
 use optics_gfx::{CornerRadii, Encoder};
 use terse_editor::Projection;
 use terse_editor::block::BlockShape;
-use terse_editor::editor::{Position, Selection};
+use terse_editor::editor::{Position, Selection, SourceColumn};
 use terse_editor::model::{Block, BlockId, BlockKind, Doc};
 use terse_editor::projection::should_draw_document_hint;
 use terse_editor::projection::{Chrome, Head, Slot};
 use terse_editor::span::SpanKind;
 use terse_render::Theme;
+use terse_render::layout::VisualLine;
 use terse_render::text::{TextEngine, style, style_mono};
+use terse_store::BlobHash;
+
+use crate::image_cache::{ImageCache, ImageRender};
 
 /// Top margin of the page column.
-const PAGE_TOP: f32 = 40.0;
+const PAGE_TOP: f32 = 56.0;
 /// Bottom margin after the last block.
 const PAGE_BOTTOM: f32 = 40.0;
 /// Minimum side margin on narrow windows (the column never touches the edge).
 const MIN_SIDE: f32 = 24.0;
-/// Maximum page-column width in em of the body size (see module docs).
+/// Maximum page-column width in body ems.
 const MEASURE_EM: f32 = 40.0;
 
 /// Leading (line-height ÷ font-size) per block class.
-const LEAD_BODY: f32 = 1.6;
+const LEAD_BODY: f32 = 1.7;
 const LEAD_HEADING: f32 = 1.25;
 const LEAD_CODE: f32 = 1.5;
 
-/// Heading sizes as multiples of the body size — 1.25 modular scale.
-/// H1..H6: 33.2 / 26.6 / 21.3 / 19.0 / 17 / 17 at the 17px body.
-const HEADING_SCALE: [f32; 6] = [1.953, 1.563, 1.25, 1.118, 1.0, 1.0];
+/// Heading sizes as multiples of the body size, from H1 to H6.
+const HEADING_SCALE: [f32; 6] = [1.88, 1.52, 1.26, 1.12, 1.04, 1.0];
 /// Heading base weight (semibold); a Bold mark bumps it to 700.
-const HEADING_WEIGHT: f32 = 600.0;
+const HEADING_WEIGHT: f32 = 650.0;
 const BODY_WEIGHT: f32 = 400.0;
 const BOLD_WEIGHT: f32 = 700.0;
 
@@ -85,25 +67,72 @@ const MARKER_GAP: f32 = 8.0;
 const QUOTE_BAR_W: f32 = 3.0;
 const QUOTE_GAP: f32 = 9.0;
 /// Code block inner padding / corner radius.
-const CODE_PAD_H: f32 = 10.0;
+const CODE_PAD_H: f32 = 14.0;
 const CODE_PAD_V: f32 = 6.0;
 const CODE_RADIUS: f32 = 6.0;
+/// Inline image preview geometry constants.
+const IMAGE_GAP: f32 = 8.0;
+const IMAGE_RADIUS: f32 = 6.0;
+const IMAGE_MAX_H: f32 = 360.0;
+const IMAGE_PLACEHOLDER_W: f32 = 320.0;
+const IMAGE_PLACEHOLDER_H: f32 = 180.0;
 /// Caret blink period.
 const CARET_BLINK_MS: u128 = 530;
 
-/// Per-frame layout result published back to the app for hit-testing/scroll.
-#[derive(Debug, Clone, Default)]
-pub struct EditorMetrics {
-    pub content_height: f32,
-    pub caret_x: Option<f32>,
-    pub caret_y: Option<f32>,
-    pub caret_advance: f32,
+/// One visible inline image preview slot in viewport-local coordinates,
+/// recorded during [`EditorView::paint`] for test verification.
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct VisibleImage {
+    pub hash: BlobHash,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+#[derive(Debug, Clone)]
+struct LaidImage {
+    hash: BlobHash,
+    y_off: f32,
+    w: f32,
+    h: f32,
+}
+
+/// Ephemeral replacement of the selected range. The document, undo stack and
+/// Markdown written to disk never contain uncommitted input.
+struct Composition {
+    block: Block,
+    replaced: std::ops::RangeInclusive<usize>,
+    range: Selection,
+    cursor: Position,
+}
+
+impl Composition {
+    fn new(doc: &Doc, selection: Selection, (text, cursor): (&str, u32)) -> Option<Self> {
+        let (a, b) = selection.ordered(doc);
+        let start = doc.index_of(a.block)?;
+        let end = doc.index_of(b.block)?;
+        let mut source = doc.blocks[start].text.get(..a.offset)?.to_owned();
+        source.push_str(text);
+        source.push_str(doc.blocks[end].text.get(b.offset..)?);
+        let before = text.get(..cursor as usize).unwrap_or(text);
+        Some(Self {
+            block: Block::new(a.block, source),
+            replaced: start..=end,
+            range: Selection {
+                anchor: a,
+                focus: Position::new(a.block, a.offset + text.len()),
+            },
+            cursor: Position::new(a.block, a.offset + before.len()),
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Reveal-on-focus ("Typora live rendering")
 //
-// Source-authoritative projection (ADR-0021) lives in
+// Source-authoritative projection lives in
 // `terse_editor::projection`; this view only consumes it.
 //
 // Every Markdown delimiter the user types is a real character in `block.text`.
@@ -121,16 +150,8 @@ pub struct EditorMetrics {
 // chrome is suppressed exactly while the literal marker is revealed — a
 // focused bullet shows a dim `- `, never a dim `- ` next to a bullet dot.
 //
-// # Slots (ADR-0024)
-//
-// Revealing a marker must not move the content. A kind that paints an ornament
-// in the gutter (dot, number, checkbox, bar, card header, rule) therefore
-// **hangs** its revealed marker in that same gutter: the slot is sized from the
-// source marker, so `•` and `- ` occupy one box and the text column never
-// shifts (`[INV-BLOCK-09]`). A heading owns no gutter — nothing to hang into —
-// so its marker is a line prefix in the content flow and the line does shift,
-// exactly as an inline `**` does.
-// ---------------------------------------------------------------------------
+// A focused source line owns the full text column. Only preview ornaments
+// need a gutter. Fenced containers retain their header band in both modes.
 
 /// One laid-out block: the y of its top, its total height, and the wrapped
 /// line byte-ranges with their pixel widths and heights.
@@ -144,11 +165,6 @@ pub struct EditorMetrics {
 ///     │                   │  (gutter)    │            │
 /// ```
 ///
-/// `text_x` is a **reveal-invariant**: the marker slot is sized from the source
-/// marker (which exists whether or not it is shown), so touching the block swaps
-/// the ornament for the literal marker inside the same box and no glyph on the
-/// line moves (ADR-0024 `[INV-BLOCK-09]`).
-///
 /// # Incremental relayout
 ///
 /// A laid block carries the [`BlockKey`] it was derived from, so a relayout
@@ -159,7 +175,7 @@ pub struct EditorMetrics {
 /// re-adopts the rest verbatim, which brings the same keystroke under a
 /// millisecond. Nothing is cached "by revision" — the comparison against the
 /// inputs *is* the invalidation, so a new mutation path cannot forget to
-/// invalidate (the same derivation-over-declaration rule as ADR-0026).
+/// invalidate (the same derivation-over-declaration rule as repaint).
 #[derive(Debug, Clone)]
 struct LaidBlock {
     id: BlockId,
@@ -167,11 +183,9 @@ struct LaidBlock {
     h: f32,
     /// Left edge of the marker slot (the gutter).
     marker_x: f32,
-    /// Where the content starts. Invariant under reveal.
+    /// Text origin, equal to the page origin for an editable line prefix.
     text_x: f32,
-    /// The bytes the marker slot paints while the head is revealed, as source:
-    /// the marker alone for a gutter kind, the whole opening line for a band
-    /// kind, empty for a flow kind (whose marker lives in the flow).
+    /// Source range painted in the separate header of a fenced block.
     slot_src: std::ops::Range<usize>,
     /// `slot_src`'s text, trailing whitespace trimmed — what is actually drawn.
     marker: String,
@@ -181,14 +195,18 @@ struct LaidBlock {
     band_h: f32,
     /// Top inset before the first body line (a code card's band + padding).
     text_y_off: f32,
-    /// (lo, hi, width, height) per visual line.
-    lines: Vec<(usize, usize, f32, f32)>,
+    lines: Vec<VisualLine>,
+    /// Source byte ranges for keyboard motion, independent of reveal state.
+    source_rows: Vec<Range<usize>>,
+    runs: Vec<DrawItem>,
     /// Font size and base weight this block is wrapped and drawn with.
     size: f32,
     weight: f32,
     /// Display projection of this block's source (delimiters of untouched
     /// spans elided, hanging marker kept out of the flow), plus its map.
     proj: Projection,
+    /// Inline image preview slots stacked beneath this block's text lines.
+    images: Vec<LaidImage>,
     /// Everything this block's layout was derived from, so the next layout can
     /// reuse it verbatim when none of those inputs moved ([`BlockKey`]).
     key: BlockKey,
@@ -203,7 +221,7 @@ struct LaidBlock {
 /// keeps its wrapped lines, its projection and its heights, and only its `y`
 /// (which depends on every preceding block) is recomputed. Nothing has to
 /// remember to invalidate it — the comparison *is* the invalidation, the same
-/// derivation-over-declaration rule the repaint signature follows (ADR-0026).
+/// derivation-over-declaration rule the repaint signature follows.
 ///
 /// `src` is the block's full source, not a hash: two different sources can
 /// conceal to the same content flow (`**a**` vs `*a*` styled differently, a
@@ -231,6 +249,9 @@ struct BlockKey {
     body_px: f32,
     /// Device-pixel scale the wrapping was measured at (HiDPI moves advances).
     scale: f32,
+    /// Known `(width, height)` for each `blob://` image span in this block so
+    /// layout re-derives the block as soon as image metadata/decode arrives.
+    image_dims: Vec<(BlobHash, Option<(u32, u32)>)>,
 }
 
 impl BlockKey {
@@ -242,11 +263,6 @@ impl BlockKey {
 }
 
 impl LaidBlock {
-    /// The text layout space is built over (the projection's content flow).
-    fn text<'a>(&'a self, _block: &'a Block) -> &'a str {
-        &self.proj.text
-    }
-
     fn to_layout_caret(&self, d: usize) -> usize {
         self.proj.to_display(d)
     }
@@ -257,11 +273,10 @@ impl LaidBlock {
 
     /// The block's first line box height (a marker is centred on it).
     fn first_lh(&self) -> f32 {
-        self.lines.first().map(|l| l.3).unwrap_or(self.h)
+        self.lines.first().map(|l| l.height).unwrap_or(self.h)
     }
 
-    /// Shaped width of the marker text, in the face it is drawn with (mono for a
-    /// fence's opening line, proportional for a list/quote marker).
+    /// Width of the revealed opening fence in its own face.
     fn marker_width(&self, engine: &TextEngine) -> f32 {
         if self.marker.is_empty() {
             return 0.0;
@@ -270,19 +285,9 @@ impl LaidBlock {
         engine.shaper().measure(&self.marker, &st).width
     }
 
-    /// The top of the line the marker is drawn on: a band marker sits in the
-    /// card's header, a gutter marker on the first body line. One function, so
-    /// the painter, the caret and the selection highlight cannot disagree about
-    /// where the marker's line is.
+    /// The fence header shares one origin for drawing and pointer geometry.
     fn slot_line_top(&self, top: f32) -> f32 {
-        if self.band_h > 0.0 {
-            // The band is `line_h + CODE_PAD_V`; centring the line inside it is
-            // exactly half the padding. Derived from the band, not re-derived
-            // from `LEAD_CODE`, so the two cannot drift apart.
-            top + (self.band_h - self.band_line_h()) * 0.5
-        } else {
-            top + self.text_y_off
-        }
+        top + (self.band_h - self.band_line_h()) * 0.5
     }
 
     /// The height of the one line a band holds, from the same metrics the band
@@ -308,36 +313,19 @@ impl LaidBlock {
             scaffold_style(self.size, self.weight, color)
         }
     }
-
-    /// Left edge of the marker's glyphs, chosen so the literal marker lands where
-    /// its ornament was:
-    ///
-    /// * **list** ornaments (dot, number, checkbox) hang off the content column,
-    ///   so the marker is **right**-aligned: `- ` ends where `•` did, and a run's
-    ///   markers line up along one right edge;
-    /// * a **quote** ornament (the bar) hugs the left margin, so `> ` is
-    ///   **left**-aligned on the bar's own x — the bar and the `>` occupy the same
-    ///   spot instead of the `>` floating in the middle of the gap;
-    /// * a **band** marker starts at the body's left edge, inside the card.
-    fn marker_pen(&self, engine: &TextEngine) -> f32 {
-        match self.proj.head() {
-            Head::Gutter(_) if self.proj.shape.kind == BlockKind::Quote => self.marker_x,
-            Head::Gutter(_) => self.text_x - MARKER_GAP - self.marker_width(engine),
-            _ => self.text_x,
-        }
-    }
 }
 
 /// The retained editor view: scroll offset, caret blink phase, layout cache.
 pub struct EditorView {
+    settings: terse_store::Settings,
     scroll_y: f32,
     blocks: Vec<LaidBlock>,
     cache_key: CacheKey,
     blink_epoch: Instant,
-    last_caret: Option<Position>,
+    upstream: bool,
     preedit: Option<(String, u32)>,
     viewport_h: f32,
-    content_height: f32,
+
     /// Page-column geometry from the last layout (viewport space).
     page_x: f32,
     page_w: f32,
@@ -345,6 +333,12 @@ pub struct EditorView {
     /// forwards it to the platform IME so the candidate window tracks the
     /// caret.
     caret_rect: Option<(f32, f32, f32, f32)>,
+    /// Known natural pixel dimensions for `blob://` images referenced in the
+    /// document, fed from [`crate::image_cache::ImageCache`].
+    image_dims: HashMap<BlobHash, (u32, u32)>,
+    /// Visible inline image slots computed during the last paint (test-only).
+    #[cfg(test)]
+    visible_images: Vec<VisibleImage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -362,29 +356,54 @@ struct CacheKey {
     /// were measured with — a HiDPI change must reach the layout, not just the
     /// glyph raster.
     scale: f32,
-    /// Which block is being edited (its caret reveals atoms there), so caret
-    /// motion that stays outside atom boundaries reuses the layout.
-    focus_block: Option<BlockId>,
-    /// Source-space selection offsets: the projection's touched set changes
-    /// only when the selection crosses an atom boundary.
-    focus_offset: usize,
-    anchor_offset: usize,
+    document: i64,
+    selection: Option<Selection>,
+    composition: Option<String>,
+    upstream: bool,
 }
 
 impl EditorView {
     pub fn new() -> Self {
         Self {
+            settings: terse_store::Settings::default(),
             scroll_y: 0.0,
             blocks: Vec::new(),
             cache_key: CacheKey::default(),
             blink_epoch: Instant::now(),
-            last_caret: None,
+            upstream: false,
             preedit: None,
             viewport_h: 0.0,
-            content_height: 0.0,
+
             page_x: MIN_SIDE,
             page_w: 0.0,
             caret_rect: None,
+            image_dims: HashMap::new(),
+            #[cfg(test)]
+            visible_images: Vec::new(),
+        }
+    }
+
+    /// Update the known pixel dimensions of a managed image blob. Invalidates
+    /// layout only when the dimensions actually change.
+    pub fn set_image_dims(&mut self, hash: BlobHash, dims: (u32, u32)) {
+        if self.image_dims.get(&hash) != Some(&dims) {
+            self.image_dims.insert(hash, dims);
+            self.invalidate_layout();
+        }
+    }
+
+    /// Viewport-local image preview slots recorded by the last paint.
+    #[cfg(test)]
+    pub fn visible_images(&self) -> &[VisibleImage] {
+        &self.visible_images
+    }
+
+    pub fn configure(&mut self, settings: terse_store::Settings) {
+        if self.settings != settings {
+            self.settings = settings;
+            // The retained runs depend on the shaper family and block metrics.
+            self.blocks.clear();
+            self.invalidate_layout();
         }
     }
 
@@ -426,7 +445,7 @@ impl EditorView {
     }
 
     /// The current scroll offset, in viewport pixels. Part of the canvas
-    /// paint signature (ADR-0026): scrolling changes pixels without touching
+    /// paint signature: scrolling changes pixels without touching
     /// the document, so it must reach the repaint decision.
     pub fn scroll_offset(&self) -> f32 {
         self.scroll_y
@@ -441,34 +460,30 @@ impl EditorView {
 
     /// Force a relayout on the next paint (after an edit or a doc switch).
     pub fn invalidate_layout(&mut self) {
+        self.upstream = false;
         self.cache_key = CacheKey::default();
         // Nudge the caret blink so it stays solid right after an edit.
         self.reset_blink();
     }
 
-    /// Publish metrics back into the view (clamps scroll).
-    pub fn publish_metrics(&mut self, m: EditorMetrics) {
-        self.content_height = m.content_height;
-        let max_scroll = (m.content_height + PAGE_BOTTOM - self.viewport_h).max(0.0);
-        self.scroll_y = self.scroll_y.min(max_scroll);
+    /// One source offset can name either side of a soft line break.
+    pub fn set_upstream(&mut self, upstream: bool) {
+        self.upstream = upstream;
+    }
+    pub fn upstream(&self) -> bool {
+        self.upstream
     }
 
-    /// Nudge the scroll offset so the caret rect (viewport space) stays
-    /// inside the viewport. Idempotent while the caret is visible.
-    pub fn ensure_caret_visible(&mut self, viewport_h: f32) {
-        let Some((_, cy, _, ch)) = self.caret_rect else {
-            return;
-        };
-        if cy < 0.0 {
-            self.scroll_y = (self.scroll_y + cy).max(0.0);
-        } else if cy + ch > viewport_h {
-            self.scroll_y += cy + ch - viewport_h;
+    fn caret_line(&self, lb: &LaidBlock, offset: usize) -> usize {
+        let i = line_index_of(lb, offset);
+        if !self.upstream && lb.lines.get(i + 1).is_some_and(|l| l.lo == offset) {
+            i + 1
+        } else {
+            i
         }
     }
 
-    /// Paint the document. Returns metrics for the app to cache.
-    // The paint family threads one drawing context through every call;
-    // bundling it into a struct would churn the hot loop for no gain.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn paint(
         &mut self,
@@ -482,12 +497,39 @@ impl EditorView {
         viewport_w: f32,
         viewport_h: f32,
         body_px: f32,
-    ) -> EditorMetrics {
-        self.viewport_h = viewport_h;
+    ) {
+        self.paint_with_images(
+            encoder, engine, theme, doc, caret, selection, preedit, viewport_w, viewport_h,
+            body_px, None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_with_images(
+        &mut self,
+        encoder: &mut Encoder,
+        engine: &TextEngine,
+        theme: Theme,
+        doc: &Doc,
+        caret: Option<Position>,
+        selection: Selection,
+        preedit: Option<(&str, u32)>,
+        viewport_w: f32,
+        viewport_h: f32,
+        body_px: f32,
+        mut images: Option<&mut ImageCache>,
+    ) {
+        let composition = preedit.and_then(|p| Composition::new(doc, selection, p));
+        let focus = composition.as_ref().map_or(selection.focus, |c| c.cursor);
+
         // The page column: capped at MEASURE_EM em of the body size and
         // centred; on narrow windows it fills the width minus MIN_SIDE.
         let page_w = (viewport_w - 2.0 * MIN_SIDE)
-            .min(MEASURE_EM * body_px)
+            .min(if self.settings.wide_page {
+                f32::INFINITY
+            } else {
+                MEASURE_EM * body_px
+            })
             .max(80.0);
         let page_x = ((viewport_w - page_w) * 0.5).max(MIN_SIDE);
 
@@ -502,167 +544,199 @@ impl EditorView {
             page_x,
             body_px,
             scale: engine.scale(),
-            focus_block: Some(selection.focus.block),
-            focus_offset: selection.focus.offset,
-            anchor_offset: selection.anchor.offset,
+            document: doc.id.0,
+            selection: Some(selection),
+            composition: preedit.map(|(s, _)| s.to_owned()),
+            upstream: self.upstream,
+        };
+        let follow =
+            key != self.cache_key || self.viewport_h != viewport_h || composition.is_some();
+        self.viewport_h = viewport_h;
+        let coverage = selection.coverage(doc);
+        let local = |i: usize, block: &Block| match &composition {
+            Some(c) => (block.id == c.block.id).then_some(c.range),
+            None => coverage(i, block),
         };
         if key != self.cache_key {
-            self.layout(engine, doc, page_x, page_w, body_px, selection);
+            // Moving inside a plain paragraph or one revealed atom does
+            // not invalidate any line boxes, gutters or block positions.
+            let same_geometry = self.cache_key.revision == key.revision
+                && self.cache_key.document == key.document
+                && self.cache_key.page_width == key.page_width
+                && self.cache_key.page_x == key.page_x
+                && self.cache_key.body_px == key.body_px
+                && self.cache_key.scale == key.scale
+                && self.cache_key.composition.is_none()
+                && composition.is_none();
+            let stable = same_geometry
+                && self.cache_key.selection.is_some_and(|old| {
+                    old.is_caret()
+                        && selection.is_caret()
+                        && old.focus.block == focus.block
+                        && self
+                            .blocks
+                            .iter()
+                            .find(|b| b.id == focus.block)
+                            .is_some_and(|b| {
+                                b.proj
+                                    .matches_selection(&b.key.src, focus.block, Some(selection))
+                            })
+                });
+            if !stable {
+                let mut blocks: Vec<_> = doc.blocks.iter().collect();
+                if let Some(c) = &composition {
+                    blocks.splice(c.replaced.clone(), [&c.block]);
+                }
+                self.layout(engine, &blocks, page_x, page_w, body_px, local);
+            }
             self.page_x = page_x;
             self.page_w = page_w;
             self.cache_key = key;
         }
-        let mut metrics = EditorMetrics {
-            content_height: self.content_height(),
-            caret_x: None,
-            caret_y: None,
-            caret_advance: 0.0,
-        };
+        // Resolve the caret in document coordinates before clipping. A jump to
+        // an offscreen block must scroll and draw in the very same frame.
+        let content_h = self.content_height();
+        let max_scroll = (content_h - viewport_h).max(0.0);
+        let rect = self
+            .blocks
+            .iter()
+            .find(|b| b.id == focus.block)
+            .and_then(|lb| self.caret_rect_for(engine, lb, focus));
+        if let Some((_, y, _, h)) = rect.filter(|_| follow) {
+            let pad = body_px.min(((viewport_h - h) * 0.5).max(0.0));
+            self.scroll_y = self.scroll_y.min(y - pad).max(y + h + pad - viewport_h);
+        }
+        self.scroll_y = self.scroll_y.clamp(0.0, max_scroll);
+        let scroll_y = self.scroll_y;
+        self.caret_rect = rect.map(|(x, y, w, h)| (x, y - scroll_y, w, h));
 
-        // Clip to the viewport so painting stays cheap and text never leaks
-        // under the status bar.
         encoder.save();
         encoder.clip_rect((0.0, 0.0, viewport_w, viewport_h));
+        #[cfg(test)]
+        self.visible_images.clear();
 
-        let scroll_y = self.scroll_y;
-        // (x, y, width, height) of the caret band found during the block loop.
-        let mut caret_xy: Option<(f32, f32, f32, f32)> = None;
-        // Set when a laid-out block is missing from the doc; forces a
-        // relayout after the loop. The cache is keyed on the doc revision
-        // so this "can't happen" — but never panic in the paint path.
-        let mut stale_layout = false;
-        // Block-index span of a multi-block selection, so blocks that fall
-        // fully inside it highlight too.
-        let sel_span = if selection.is_caret() {
-            None
-        } else {
-            match (
-                doc.index_of(selection.anchor.block),
-                doc.index_of(selection.focus.block),
-            ) {
-                (Some(a), Some(b)) => Some((a.min(b), a.max(b))),
-                _ => None,
-            }
-        };
-
-        for lb in &self.blocks {
+        let start = self.blocks.partition_point(|lb| lb.y + lb.h < scroll_y);
+        for (i, lb) in self.blocks.iter().enumerate().skip(start) {
             let top = lb.y - scroll_y;
-            let bottom = top + lb.h;
-            // Cull blocks fully outside the viewport (32px slack for the
-            // variable inter-block gaps).
-            if bottom < -32.0 || top > viewport_h + 32.0 {
-                continue;
+            if top > viewport_h {
+                break;
             }
-            // `y` walks the block's body lines; a container's header band sits
-            // above the first one.
-            let mut y = top + lb.text_y_off;
-            let Some(block) = doc.get(lb.id) else {
-                stale_layout = true;
-                continue;
+            let selected = match &composition {
+                Some(c) => (c.block.id == lb.id).then_some(c.range),
+                None => coverage(i, &doc.blocks[i]),
             };
-            let text_color = text_color_for(theme, block);
-            // True when this block falls strictly inside a multi-block
-            // selection (all of its lines highlight).
-            let fully_selected = sel_span
-                .and_then(|(a, b)| doc.index_of(lb.id).map(|i| a < i && i < b))
-                .unwrap_or(false);
-
-            // The container's frame (card, accent bar), then its marker slot.
-            // The slot paints exactly one thing: the ornament while the head is
-            // concealed (`concealed ⇒ chrome`), or the literal marker while it is
-            // revealed (`revealed ⇒ scaffolding`). Never both — they are two
-            // views of one head, and they share one box (ADR-0024).
-            self.paint_container(encoder, engine, theme, block, lb, top);
-            self.paint_slot(encoder, engine, theme, block, lb, top, selection);
-
-            let text_x = lb.text_x;
-            for (lo, hi, _w, lh) in &lb.lines {
-                if lb.text(block).get(*lo..*hi).is_none() {
-                    // Wrap offsets are char-boundary aligned by
-                    // construction; if the cache is ever stale, skip the
-                    // line instead of panicking mid-frame.
-                    y += lh;
+            self.paint_container(encoder, theme, lb, top);
+            self.paint_slot(
+                encoder,
+                engine,
+                theme,
+                lb,
+                top,
+                selected.unwrap_or_else(|| Selection::caret(focus)),
+            );
+            let origin = top + lb.text_y_off;
+            let first = lb.lines.partition_point(|l| origin + l.top + l.height < 0.);
+            for line in &lb.lines[first..] {
+                let y = origin + line.top;
+                if y > viewport_h {
+                    break;
+                }
+                self.paint_line(
+                    encoder,
+                    engine,
+                    theme,
+                    lb,
+                    line,
+                    y,
+                    selected,
+                    composition.is_some(),
+                );
+            }
+            for img in &lb.images {
+                let iy = top + img.y_off;
+                if iy + img.h < 0.0 || iy > viewport_h {
                     continue;
                 }
-                // Draw selection background for this line first: the whole
-                // line box, so descenders and tall glyphs are covered.
-                self.paint_line_selection(
-                    encoder,
-                    theme,
-                    engine,
-                    block,
-                    selection,
-                    fully_selected,
-                    lb,
-                    lo,
-                    hi,
-                    text_x,
-                    y,
-                    *lh,
-                );
-
-                // Draw the glyphs (with inline marks split into runs).
-                self.draw_marked(
-                    encoder, engine, theme, block, *lo, *hi, text_x, y, lb, text_color,
-                );
-
-                y += lh;
-            }
-
-            // The caret is block-level geometry, not line-level: it can sit in
-            // the marker slot, in a container's header band, or anywhere in the
-            // content, and all three are answered by the same measurement path
-            // that paints them (ADR-0024).
-            if let Some(c) = caret {
-                if c.block == lb.id {
-                    caret_xy =
-                        self.caret_rect_for(encoder, engine, lb, top, c, preedit, text_color);
+                let state = images
+                    .as_deref_mut()
+                    .map_or(ImageRender::Loading, |cache| cache.render_state(&img.hash));
+                match state {
+                    ImageRender::Ready(gpu_img) => {
+                        terse_render::draw_image_rrect(
+                            encoder,
+                            gpu_img,
+                            lb.text_x,
+                            iy,
+                            img.w,
+                            img.h,
+                            IMAGE_RADIUS,
+                        );
+                    }
+                    ImageRender::Loading | ImageRender::Failed(_) => {
+                        encoder.fill_rrect(
+                            lb.text_x,
+                            iy,
+                            img.w,
+                            img.h,
+                            CornerRadii::uniform(IMAGE_RADIUS),
+                            0.0,
+                            theme.code_bg.to_packed(),
+                        );
+                        let label = match state {
+                            ImageRender::Failed(why) => why,
+                            _ => "Loading image…",
+                        };
+                        let st = style(12.0, theme.muted);
+                        engine.record(encoder, lb.text_x + 12.0, iy + 10.0, label, &st);
+                    }
                 }
+                encoder.stroke_rrect(
+                    lb.text_x,
+                    iy,
+                    img.w,
+                    img.h,
+                    CornerRadii::uniform(IMAGE_RADIUS),
+                    0.0,
+                    theme.border.to_packed(),
+                    1.0,
+                );
+                #[cfg(test)]
+                self.visible_images.push(VisibleImage {
+                    hash: img.hash.clone(),
+                    x: lb.text_x,
+                    y: iy,
+                    w: img.w,
+                    h: img.h,
+                });
             }
         }
 
-        if stale_layout {
-            // A laid-out block vanished from the doc; drop the cache key
-            // so the next paint relayouts from scratch.
-            self.cache_key = CacheKey::default();
-        }
-
-        // Empty-document hint. It must sit exactly where the empty block's
-        // first line (and therefore the caret) is painted — the laid block's
-        // text edge and line top — otherwise it floats a line below the
-        // caret. Drawn before the caret so the caret stays visible on top,
-        // and inside the clip so it scrolls with the document.
-        if should_draw_document_hint(doc) {
-            let hint = "Start writing…  (Ctrl+N new, Ctrl+B bold, Ctrl+E code)";
+        if composition.is_none() && should_draw_document_hint(doc) {
+            let hint = "Start writing…";
             let (hx, hy) = self
                 .blocks
                 .first()
                 .map(|lb| (lb.text_x, lb.y + lb.text_y_off - scroll_y))
                 .unwrap_or((page_x, PAGE_TOP));
-            engine.record(encoder, hx, hy, hint, &style(body_px * 0.95, theme.muted));
+            engine.record(
+                encoder,
+                hx + 3.,
+                hy + body_px * 0.16,
+                hint,
+                &style(body_px, theme.muted),
+            );
         }
 
         // Draw the caret as a thin accent bar.
-        if let Some((cx, cy, advance, caret_h)) = caret_xy {
-            if self.caret_visible() {
-                encoder.fill_rect(cx, cy, advance, caret_h, theme.caret().to_packed());
-            }
-            metrics.caret_x = Some(cx);
-            metrics.caret_y = Some(cy);
-            metrics.caret_advance = advance;
-            self.last_caret = caret;
-            self.caret_rect = Some((cx, cy, advance.max(1.0), caret_h));
-        } else {
-            self.caret_rect = None;
+        if let Some((x, y, w, h)) = self.caret_rect.filter(|_| caret.is_some()) {
+            encoder.fill_rect(x, y, w, h, theme.caret().to_packed());
         }
 
-        // Draw a subtle vertical scrollbar thumb when content exceeds viewport.
-        let content_h = metrics.content_height;
         if content_h > viewport_h + 1.0 && viewport_h > 32.0 {
             let track_pad = 8.0;
             let track_h = (viewport_h - 2.0 * track_pad).max(16.0);
             let thumb_h = ((viewport_h / content_h) * track_h).clamp(28.0, track_h);
-            let max_scroll = (content_h + PAGE_BOTTOM - viewport_h).max(1.0);
+
             let frac = (self.scroll_y / max_scroll).clamp(0.0, 1.0);
             let thumb_y = track_pad + frac * (track_h - thumb_h);
             let thumb_w = 5.0;
@@ -684,8 +758,6 @@ impl EditorView {
         }
 
         encoder.restore();
-
-        metrics
     }
 
     fn content_height(&self) -> f32 {
@@ -697,25 +769,29 @@ impl EditorView {
     fn layout(
         &mut self,
         engine: &TextEngine,
-        doc: &Doc,
+        blocks: &[&Block],
         page_x: f32,
         page_w: f32,
         body_px: f32,
-        selection: Selection,
+        local: impl Fn(usize, &Block) -> Option<Selection>,
     ) {
         // Keep the previous layout available for reuse while the new one is
         // built: a keystroke changes one block, and the other few hundred must
         // not be re-wrapped (`BlockKey`). Consuming the vector moves each
         // reuse out wholesale — an unchanged block is never copied.
         let mut previous = std::mem::take(&mut self.blocks).into_iter();
+        self.blocks.reserve(blocks.len());
+        // Structural edits can shift the remaining indices. Only allocate an
+        // id lookup for that suffix, keeping ordinary typing on a linear path.
+        let mut shifted = None;
         let mut y = PAGE_TOP;
         let mut prev_kind: Option<BlockKind> = None;
-        // Marker gutters are sized per run from the source (ADR-0024), so a
+        // Marker gutters are sized per run from the source, so a
         // `9.`/`10.` list lines up and a wide marker never pushes the text.
-        let slot_w = slot_widths(engine, doc, body_px);
+        let slot_w = slot_widths_for(engine, blocks, body_px);
         let scale = engine.scale();
-        for (i, block) in doc.blocks.iter().enumerate() {
-            // Structure is derived from the source (ADR-0022), never stored.
+        for (i, block) in blocks.iter().copied().enumerate() {
+            // Structure is derived from the source, never stored.
             let shape = block.shape();
             let kind = shape.kind;
             // Inter-block gap: margins collapse CSS-style — the larger of
@@ -724,54 +800,61 @@ impl EditorView {
                 y += space_after(prev, body_px).max(space_before(kind, body_px));
             }
 
-            let m = kind_metrics(kind, body_px);
-            // Three columns (ADR-0024). `columns` is a pure function of the
-            // derived kind, the indent level and the page — it never sees the
-            // marker or the selection, which is exactly why revealing a marker
-            // cannot move the text (`[INV-BLOCK-09]`).
-            let cols = columns(
-                shape.kind,
-                shape.indent,
-                shape.literal,
-                slot_w[i],
-                page_x,
-                page_w,
-            );
+            let mut m = kind_metrics(kind, body_px);
+            match kind {
+                BlockKind::Heading { .. } if self.settings.compact_headings => {
+                    m.size = body_px + (m.size - body_px) * 0.55;
+                    m.line_h = m.size * LEAD_HEADING;
+                }
+                BlockKind::Heading { .. } | BlockKind::Code | BlockKind::Math => {}
+                _ => m.line_h = m.size * self.settings.line_height,
+            }
+            let selection = local(i, block);
+            let sel = selection.map(|s| (s.anchor.offset, s.focus.offset));
+            // Editable prefixes include their original indent and separator.
+            // Applying preview columns as well would count both spaces twice.
+            let source_line = !shape.literal
+                && terse_editor::projection::head_touched(&block.text, selection, block.id, &shape);
+            let (indent, gutter) = if source_line {
+                (0, 0.)
+            } else {
+                (shape.indent, slot_w[i])
+            };
             let BlockColumns {
-                indent_x: _,
                 marker_x,
                 text_x,
                 avail,
-            } = cols;
-            // Source-authoritative projection (ADR-0021/0022/0024): the block's
-            // marker and its inline delimiters are the same mechanism. Layout
-            // runs over the *content flow*; a slotted marker never enters it.
-            let sel = (selection.focus.block == block.id || selection.anchor.block == block.id)
-                .then(|| {
-                    let (a, b) = (selection.anchor.offset, selection.focus.offset);
-                    (a.min(b), a.max(b))
-                });
-            // A block whose every layout input is unchanged keeps its geometry
-            // verbatim: same source, same derived structure, same reveal state,
-            // same columns, same scale. Only its top moves, and that is
-            // arithmetic (`y`), not layout.
-            //
-            // Position is part of the test as well: the candidate can only be
-            // the block that sat in this slot, so a block inserted or removed
-            // earlier in the document re-derives everything after it (a
-            // shifted source would answer "unchanged" and be reused under the
-            // wrong identity).
-            if let Some(mut old) = previous.next() {
-                if old.id == block.id
-                    && old
-                        .key
-                        .matches(&block.text, kind, shape.indent, shape.literal)
-                    && old.key.sel == sel
-                    && old.key.slot_w == slot_w[i]
+                ..
+            } = columns(kind, indent, shape.literal, gutter, page_x, page_w);
+            if previous
+                .as_slice()
+                .first()
+                .is_some_and(|b| b.id != block.id)
+            {
+                shifted = Some(
+                    previous
+                        .by_ref()
+                        .map(|b| (b.id, b))
+                        .collect::<std::collections::HashMap<_, _>>(),
+                );
+            }
+            let old = match &mut shifted {
+                Some(map) => map.remove(&block.id),
+                None => previous.next(),
+            };
+            let image_dims = block_image_dims(block, &shape, &self.image_dims);
+            if let Some(mut old) = old {
+                if old
+                    .key
+                    .matches(&block.text, kind, shape.indent, shape.literal)
+                    && (old.key.sel == sel
+                        || old.proj.matches_selection(&block.text, block.id, selection))
+                    && old.key.slot_w == gutter
                     && old.key.text_x == text_x
                     && old.key.avail == avail
                     && old.key.body_px == body_px
                     && old.key.scale == scale
+                    && old.key.image_dims == image_dims
                 {
                     old.y = y;
                     y += old.h;
@@ -787,7 +870,7 @@ impl EditorView {
             } else {
                 style(m.size, terse_render::Rgba::hex(0)).with_weight(m.weight)
             };
-            let proj = Projection::of(block, sel.map(|_| selection));
+            let proj = Projection::of(block, selection);
             // What the slot paints while revealed, and the text of it. A flow
             // kind's marker is already in the flow, so its slot is empty.
             let slot_src = proj
@@ -800,7 +883,56 @@ impl EditorView {
                 .get(slot_src.clone())
                 .map(|s| s.trim_end().to_string())
                 .unwrap_or_default();
-            let lines = engine.wrap(&proj.text, &wrap_style, avail);
+            let runs = line_items(&proj, 0, proj.text.len());
+            let styles: Vec<_> = runs
+                .iter()
+                .map(|it| {
+                    (
+                        it.e,
+                        run_style(
+                            m.size,
+                            m.weight,
+                            shape.literal,
+                            terse_render::Rgba::hex(0),
+                            it,
+                        ),
+                    )
+                })
+                .collect();
+            let lines = terse_render::layout::wrap_editable(
+                engine.shaper(),
+                &proj.text,
+                &wrap_style,
+                avail,
+                &styles,
+                m.line_h,
+            );
+            // Keyboard rows include every source byte. Plain paragraphs can
+            // reuse their existing breaks. A fence header is a separate line.
+            let source_rows = if shape.literal {
+                let start = shape.content.start;
+                let mut rows = Vec::with_capacity(lines.len() + 1);
+                rows.push(0..block.text[..start].trim_end_matches(['\r', '\n']).len());
+                if start < block.text.len() || block.text.ends_with('\n') {
+                    rows.extend(lines.iter().map(|l| start + l.lo..start + l.hi));
+                }
+                rows
+            } else if shape.marker.is_empty() && proj.spans.is_empty() {
+                lines.iter().map(|l| l.lo..l.hi).collect()
+            } else {
+                terse_render::layout::wrap_editable(
+                    engine.shaper(),
+                    &block.text,
+                    &wrap_style,
+                    page_w,
+                    &[],
+                    m.line_h,
+                )
+                .into_iter()
+                .map(|l| l.lo..l.hi)
+                .collect()
+            };
+
             // A container's opening line lives in a header band above the body,
             // so the card's geometry is reveal-invariant too: the band is sized
             // from the fence's own source, shown or hidden.
@@ -809,20 +941,22 @@ impl EditorView {
                 _ => 0.0,
             };
             let text_y_off = band_h + if shape.literal { CODE_PAD_V } else { 0.0 };
-            let mut laid: Vec<(usize, usize, f32, f32)> = Vec::with_capacity(lines.len());
-            let mut h = 0.0;
-            for wl in &lines {
-                let w = wl.metrics.width;
-                let lh = m.line_h.max(wl.metrics.height);
-                laid.push((wl.lo, wl.hi, w, lh));
-                h += lh;
-            }
-            if h == 0.0 {
-                h = m.line_h; // empty block still reserves a line
-            }
+            let mut h = lines.last().map_or(m.line_h, |l| l.top + l.height);
             h += text_y_off;
             if shape.literal {
                 h += CODE_PAD_V;
+            }
+            let mut images = Vec::with_capacity(image_dims.len());
+            for (hash, dims) in &image_dims {
+                let (iw, ih) = fit_image_box(*dims, avail);
+                h += IMAGE_GAP;
+                images.push(LaidImage {
+                    hash: hash.clone(),
+                    y_off: h,
+                    w: iw,
+                    h: ih,
+                });
+                h += ih;
             }
 
             self.blocks.push(LaidBlock {
@@ -835,21 +969,25 @@ impl EditorView {
                 marker,
                 band_h,
                 text_y_off,
-                lines: laid,
+                lines,
+                source_rows,
+                runs,
                 size: m.size,
                 weight: m.weight,
                 proj,
+                images,
                 key: BlockKey {
                     src: block.text.clone(),
                     kind,
                     indent: shape.indent,
                     literal: shape.literal,
                     sel,
-                    slot_w: slot_w[i],
+                    slot_w: gutter,
                     text_x,
                     avail,
                     body_px,
                     scale,
+                    image_dims,
                 },
             });
             prev_kind = Some(kind);
@@ -866,29 +1004,21 @@ impl EditorView {
 
     /// Map a viewport-space point to a document position (mouse input).
     /// Points above the first block / below the last clamp to the nearest
-    /// edge; the paragraph gap belongs to the block above it. Returns `None`
+    /// edge. The paragraph gap belongs to the block below it. Returns `None`
     /// before the first layout.
-    pub fn hit_test(&self, engine: &TextEngine, doc: &Doc, x: f32, y: f32) -> Option<Position> {
-        let first = self.blocks.first()?;
+    pub fn hit_test(
+        &self,
+        engine: &TextEngine,
+        doc: &Doc,
+        x: f32,
+        y: f32,
+    ) -> Option<(Position, bool)> {
         let y = y + self.scroll_y;
-        // The block owns the gap *above* it (space-before), so a point in a
-        // gap belongs to the block below it.
-        let lb_idx = if y <= first.y {
-            0
-        } else {
-            let mut idx = self.blocks.len() - 1;
-            for (i, lb) in self.blocks.iter().enumerate() {
-                if y < lb.y + lb.h {
-                    idx = i;
-                    break;
-                }
-            }
-            idx
-        };
-        let lb = &self.blocks[lb_idx];
-        let block = doc.get(lb.id)?;
+        let i = self.blocks.partition_point(|b| b.y + b.h <= y);
+        let lb = self.blocks.get(i).or_else(|| self.blocks.last())?;
+        doc.get(lb.id)?;
         if lb.lines.is_empty() {
-            return Some(Position::new(lb.id, 0));
+            return Some((Position::new(lb.id, 0), false));
         }
         // A container's header band sits above the body: a click there belongs to
         // the opening line's own bytes, not to the first body line.
@@ -905,135 +1035,133 @@ impl EditorView {
             } else {
                 head.start
             });
-            return Some(Position::new(lb.id, off));
+            return Some((Position::new(lb.id, off), false));
         }
         let ly = (y - lb.y - lb.text_y_off).max(0.0);
-        let mut acc = 0.0;
-        let mut line_idx = lb.lines.len() - 1;
-        for (i, (_, _, _, lh)) in lb.lines.iter().enumerate() {
-            if ly < acc + lh {
-                line_idx = i;
-                break;
-            }
-            acc += lh;
-        }
+        let line_idx = lb
+            .lines
+            .partition_point(|l| l.top + l.height <= ly)
+            .min(lb.lines.len() - 1);
         // The caret column is measured from the content column and may be
         // negative: a click left of it lands in the marker slot, whose bytes are
-        // real characters the pointer must be able to reach (ADR-0024). One
-        // geometry path serves the pointer, the caret and vertical motion.
-        let byte = self.line_byte(engine, block, lb, line_idx, x - lb.text_x);
-        Some(Position::new(lb.id, byte))
+        // real characters the pointer must be able to reach. One
+        // geometry path serves pointer hits and the painted caret.
+        let byte = self.line_byte(engine, lb, line_idx, x - lb.text_x);
+        Some((
+            Position::new(lb.id, byte),
+            lb.to_layout_caret(byte) == lb.lines[line_idx].hi,
+        ))
     }
 
-    /// The visual-line `[start, end)` byte range (block-absolute, doc space)
-    /// the given position's caret is painted on — the Home/End targets.
-    ///
-    /// The first line's start is the block's own start, so `Home` reaches a
-    /// revealed marker; every other line starts at its content.
-    pub fn visual_line_range(&self, pos: Position) -> Option<(usize, usize)> {
-        let lb = self.blocks.iter().find(|b| b.id == pos.block)?;
-        let i = line_index_of(lb, lb.to_layout_caret(pos.offset));
-        let (lo, hi, _, _) = lb.lines.get(i).copied()?;
-        // A gutter marker hangs on the *first* line, so the first line's start
-        // is the block's own start (Home reaches the marker). A container's
-        // opening line is a band above the body, so its first body line starts at
-        // the content.
-        let start = if i == 0 && !lb.proj.shape.literal {
-            lb.proj.shape.head().start
+    /// Before first paint or between an edit and its next layout, use
+    /// explicit line breaks. Never apply cached offsets to different text.
+    fn source_rows<'a>(&'a self, index: usize, block: &Block) -> Cow<'a, [Range<usize>]> {
+        if let Some(lb) = self
+            .blocks
+            .get(index)
+            .filter(|lb| lb.id == block.id && lb.key.src == block.text)
+        {
+            return Cow::Borrowed(&lb.source_rows);
+        }
+        let mut start = 0;
+        Cow::Owned(
+            block
+                .text
+                .split('\n')
+                .map(|line| {
+                    let range = start..start + line.trim_end_matches('\r').len();
+                    start += line.len() + 1;
+                    range
+                })
+                .collect(),
+        )
+    }
+
+    fn source_row_index(&self, rows: &[Range<usize>], offset: usize) -> usize {
+        let i = rows.partition_point(|r| r.end < offset).min(rows.len() - 1);
+        if !self.upstream && rows.get(i + 1).is_some_and(|r| r.start == offset) {
+            i + 1
         } else {
-            lb.to_doc(lo)
-        };
-        Some((start, lb.to_doc(hi)))
+            i
+        }
     }
 
-    /// Move one visual line up/down, keeping a goal column. `None` at the
-    /// document's first (up) / last (down) visual line.
-    ///
-    /// The goal column is **viewport x**, not an offset into the line: blocks do
-    /// not share a content column (an indent, a list gutter, a quote bar and a
-    /// card's padding all shift it), so a block-relative column would drift by the
-    /// difference every time vertical motion crossed such a boundary — pressing
-    /// `Down` out of a nested item would slide the caret right by one indent.
+    pub fn visual_line_range(&self, doc: &Doc, pos: Position) -> Option<(usize, usize)> {
+        let i = doc.index_of(pos.block)?;
+        let rows = self.source_rows(i, &doc.blocks[i]);
+        let row = &rows[self.source_row_index(&rows, pos.offset)];
+        Some((row.start, row.end))
+    }
+
+    /// Preserve the Markdown grapheme column across rows. Pixel hit testing
+    /// belongs to pointer input and must never choose a keyboard destination.
     pub fn visual_vertical(
         &self,
-        engine: &TextEngine,
         doc: &Doc,
         pos: Position,
         up: bool,
-        goal_x: Option<f32>,
-    ) -> Option<(Position, f32)> {
-        let lb_idx = self.blocks.iter().position(|b| b.id == pos.block)?;
-        let lb = &self.blocks[lb_idx];
-        let line_idx = line_index_of(lb, lb.to_layout_caret(pos.offset));
-        // Goal and answer are both viewport x, so nothing has to be re-based when
-        // the target block has a different content column.
-        let x = match goal_x {
-            Some(g) => g,
-            None => lb.text_x + self.line_x(engine, lb, line_idx, pos.offset),
-        };
-        let (t_lb, t_line) = if up {
-            if line_idx > 0 {
-                (lb_idx, line_idx - 1)
-            } else if lb_idx > 0 {
-                let prev = &self.blocks[lb_idx - 1];
-                (lb_idx - 1, prev.lines.len().saturating_sub(1))
-            } else {
-                return None;
-            }
-        } else if line_idx + 1 < lb.lines.len() {
-            (lb_idx, line_idx + 1)
-        } else if lb_idx + 1 < self.blocks.len() {
-            (lb_idx + 1, 0)
+        goal: Option<SourceColumn>,
+    ) -> Option<(Position, SourceColumn, bool)> {
+        let index = doc.index_of(pos.block)?;
+        let block = &doc.blocks[index];
+        let rows = self.source_rows(index, block);
+        let i = self.source_row_index(&rows, pos.offset);
+        let current = &rows[i];
+        let column = goal.unwrap_or_else(|| {
+            SourceColumn::at(
+                &block.text[current.clone()],
+                pos.offset.saturating_sub(current.start),
+            )
+        });
+        let (target, row) = if up && i > 0 {
+            (block, rows[i - 1].clone())
+        } else if !up && i + 1 < rows.len() {
+            (block, rows[i + 1].clone())
         } else {
-            return None;
+            let next = if up { index.checked_sub(1)? } else { index + 1 };
+            let target = doc.blocks.get(next)?;
+            let other = self.source_rows(next, target);
+            let row = if up { other.last()? } else { other.first()? };
+            (target, row.clone())
         };
-        let tb = &self.blocks[t_lb];
-        if tb.lines.is_empty() {
-            return Some((Position::new(tb.id, 0), x));
-        }
-        let t_block = doc.get(tb.id)?;
-        let byte = self.line_byte(engine, t_block, tb, t_line, x - tb.text_x);
-        Some((Position::new(tb.id, byte), x))
+        let byte = row.start + column.offset(&target.text[row.clone()]);
+        Some((Position::new(target.id, byte), column, byte == row.end))
+    }
+
+    fn band_byte(&self, engine: &TextEngine, lb: &LaidBlock, x: f32) -> usize {
+        let Some(_) = lb.proj.head().outside_flow() else {
+            return lb.proj.shape.head().start;
+        };
+        let style = lb.marker_style(terse_render::Rgba::hex(0));
+        lb.slot_src.start
+            + engine
+                .shaper()
+                .byte_for_x(&lb.marker, (x - lb.text_x).max(0.0), &style)
+                .min(lb.marker.len())
     }
 
     /// Segment-aware x of `offset` (block-absolute doc byte) within laid line
     /// `line`, relative to the content column — the caret x. An offset inside a
     /// revealed marker maps into the slot, so the caret lands on the byte it is
-    /// actually drawn over (ADR-0024).
+    /// actually drawn over.
     fn line_x(&self, engine: &TextEngine, lb: &LaidBlock, line: usize, offset: usize) -> f32 {
         if let Some(x) = self.slot_x(engine, lb, offset) {
             return x - lb.text_x;
         }
-        let Some(&(lo, hi, _, _)) = lb.lines.get(line) else {
-            return 0.0;
-        };
-        self.display_x(engine, lb, lo, hi, lb.to_layout_caret(offset))
+        self.display_x(engine, lb, &lb.lines[line], lb.to_layout_caret(offset))
     }
 
     /// Segment-aware doc byte offset (block-absolute) for `x` (relative to the
     /// content column) within laid line `line`. Past the line's end width returns
     /// the line's end; left of the content column it lands in the marker slot.
-    fn line_byte(
-        &self,
-        engine: &TextEngine,
-        block: &Block,
-        lb: &LaidBlock,
-        line: usize,
-        x: f32,
-    ) -> usize {
-        if let Some(off) = self.slot_byte(engine, lb, lb.text_x + x) {
-            return off;
+    fn line_byte(&self, engine: &TextEngine, lb: &LaidBlock, line: usize, x: f32) -> usize {
+        if line == 0 && x < 0.0 && lb.proj.slot() == Slot::Gutter {
+            return lb.proj.shape.marker.start;
         }
-        let Some(&(lo, hi, _, _)) = lb.lines.get(line) else {
-            return 0;
-        };
-        if lb.text(block).get(lo..hi).is_none() {
-            return lo;
-        }
-        lb.to_doc(self.display_byte(engine, lb, lo, hi, x))
+        lb.to_doc(self.display_byte(engine, lb, &lb.lines[line], x))
     }
 
-    /// The caret's rect for `caret` inside `lb`, painting the IME preedit inline
+    /// The caret in document coordinates, including the IME cursor
     /// when there is one. `None` when the caret is not on this block's visible
     /// geometry (e.g. it sits in a marker the layout has not revealed).
     ///
@@ -1044,20 +1172,14 @@ impl EditorView {
     ///   caret tracks bold/code segments;
     /// * **nothing** — the offset maps to a concealed run, whose anchor is
     ///   already covered by one of the two above.
-    #[allow(clippy::too_many_arguments)]
     fn caret_rect_for(
         &self,
-        encoder: &mut Encoder,
         engine: &TextEngine,
         lb: &LaidBlock,
-        top: f32,
         caret: Position,
-        preedit: Option<(&str, u32)>,
-        text_color: terse_render::Rgba,
     ) -> Option<(f32, f32, f32, f32)> {
-        let caret_h = lb.size * 1.3;
-        // A caret on a revealed marker is drawn on the marker's own line, at the
-        // byte it is over — in the gutter, or in the card's header band.
+        let top = lb.y;
+        let caret_h = lb.size * 1.24;
         if let Some(x) = self.slot_x(engine, lb, caret.offset) {
             let line_h = if lb.band_h > 0.0 {
                 lb.band_line_h()
@@ -1067,122 +1189,49 @@ impl EditorView {
             let line_top = lb.slot_line_top(top);
             return Some((x, line_top + (line_h - caret_h) * 0.5, 2.0, caret_h));
         }
-        let line = line_index_of(lb, lb.to_layout_caret(caret.offset));
-        let (lo, hi, _, lh) = *lb.lines.get(line)?;
-        let ce = lb.to_layout_caret(caret.offset);
-        if ce < lo || ce > hi {
-            return None;
-        }
-        // The line's top, accumulated from the block's own line boxes.
-        let line_top = top + lb.text_y_off + lb.lines.iter().take(line).map(|l| l.3).sum::<f32>();
-        let band_y = line_top + (lh - caret_h) * 0.5;
+        let line = self.caret_line(lb, lb.to_layout_caret(caret.offset));
+        let row = lb.lines.get(line)?;
+        let band_y = top + lb.text_y_off + row.top + (row.height - caret_h) * 0.5;
         let base = self.line_x(engine, lb, line, caret.offset);
-        let Some((pt, pc)) = preedit else {
-            return Some((lb.text_x + base, band_y, 2.0, caret_h));
-        };
-        // IME preedit: paint the uncommitted text inline at the caret offset,
-        // underlined (platform convention), and put the caret after the preedit
-        // cursor. `pc` is a byte offset into `pt`; clamp to a char boundary
-        // defensively.
-        let st = style(lb.size, text_color).with_weight(lb.weight);
-        let px = lb.text_x + base;
-        engine.record(encoder, px, line_top, pt, &st);
-        let full_w = engine.shaper().measure(pt, &st).width;
-        encoder.fill_rect(
-            px,
-            band_y + caret_h + 1.0,
-            full_w,
-            1.5,
-            text_color.to_packed(),
-        );
-        let before_cursor = pt.get(..pc as usize).unwrap_or(pt);
-        let extra = engine.shaper().measure(before_cursor, &st).width;
-        Some((px + extra, band_y, 2.0, caret_h))
+        Some((lb.text_x + base, band_y, 2.0, caret_h))
     }
 
-    /// Paint a container's **frame**: the card a fenced block lives in, and the
-    /// accent bar that tells display math apart from code. The frame belongs to
-    /// the container, not to its marker, so it is painted in both states and its
-    /// geometry never depends on the selection.
-    fn paint_container(
-        &self,
-        encoder: &mut Encoder,
-        _engine: &TextEngine,
-        theme: Theme,
-        block: &Block,
-        lb: &LaidBlock,
-        top: f32,
-    ) {
-        let shape = block.shape();
-        match shape.kind {
-            BlockKind::Code => {
-                // Padded, rounded card spanning the page column (GitHub/Notion
-                // convention). The band and padding are folded into the block's
-                // laid height, so text never touches the edge.
-                encoder.fill_rrect(
-                    self.page_x,
-                    top,
-                    self.page_w,
-                    lb.h,
-                    CornerRadii::uniform(CODE_RADIUS),
-                    0.0,
-                    theme.code_bg.to_packed(),
-                );
-            }
-            BlockKind::Math => {
-                // Display math: the same card with an accent bar so the two
-                // literal containers stay visually distinct. V1 renders the
-                // LaTeX source verbatim; typesetting is roadmap (ch. 08).
-                encoder.fill_rrect(
-                    self.page_x,
-                    top,
-                    self.page_w,
-                    lb.h,
-                    CornerRadii::uniform(CODE_RADIUS),
-                    0.0,
-                    theme.code_bg.to_packed(),
-                );
-                encoder.fill_rect(
-                    self.page_x,
-                    top,
-                    3.0,
-                    lb.h,
-                    theme.accent.with_alpha(140).to_packed(),
-                );
-            }
-            _ => {}
+    fn paint_container(&self, encoder: &mut Encoder, theme: Theme, lb: &LaidBlock, top: f32) {
+        if lb.proj.shape.literal && self.settings.code_background {
+            encoder.fill_rrect(
+                self.page_x,
+                top,
+                self.page_w,
+                lb.h,
+                CornerRadii::uniform(CODE_RADIUS),
+                0.0,
+                theme.code_bg.to_packed(),
+            );
+        }
+        if lb.proj.shape.kind == BlockKind::Math {
+            encoder.fill_rect(
+                self.page_x,
+                top,
+                3.,
+                lb.h,
+                theme.accent.with_alpha(140).to_packed(),
+            );
         }
     }
 
-    /// Paint the **marker slot**: exactly one of the two views of the block's
-    /// head (ADR-0024).
-    ///
-    /// * head concealed → its ornament (`concealed ⇒ chrome`): dot, number,
-    ///   checkbox, quote bar, language badge, divider rule;
-    /// * head revealed → the marker's own bytes, dimmed (`revealed ⇒
-    ///   scaffolding`), right-aligned against the content column so the marker's
-    ///   last character abuts the text exactly where the ornament's right edge
-    ///   was.
-    ///
-    /// The two are mutually exclusive by construction, and they share one box, so
-    /// switching between them moves nothing (`[INV-BLOCK-09]`). The slot is always
-    /// at least as wide as its own marker (`slot_widths` guarantees it per run),
-    /// so a revealed marker can never spill into the content or be clipped.
-    #[allow(clippy::too_many_arguments)] // see paint()
+    /// Draw preview ornaments or the opening fence. Active source prefixes
+    /// already participate in normal text layout and painting.
     fn paint_slot(
         &self,
         encoder: &mut Encoder,
         engine: &TextEngine,
         theme: Theme,
-        block: &Block,
         lb: &LaidBlock,
         top: f32,
         selection: Selection,
     ) {
         let first_lh = lb.first_lh();
         let first_mid = top + lb.text_y_off + first_lh * 0.5;
-        // Ornaments are measured in the same face the revealed marker is drawn
-        // in, so the two occupy one box down to the pixel (`[INV-BLOCK-09]`).
         let st = lb.marker_style(theme.muted);
 
         match lb.proj.head() {
@@ -1203,11 +1252,11 @@ impl EditorView {
                 }
                 Some(Chrome::Number) => {
                     // The numeral is the source's own, punctuation included
-                    // (ADR-0024 `[INV-BLOCK-10]`): a gutter may neither renumber a
+                    // (`[INV-BLOCK-10]`): a gutter may neither renumber a
                     // run the user wrote nor repunctuate `1)` into `1.`.
                     // Right-aligned so ones/tens columns line up down a list (LMS
                     // house style) — the punctuation abuts the content.
-                    let Some(label) = lb.ornament_numeral(&block.text) else {
+                    let Some(label) = lb.ornament_numeral(&lb.key.src) else {
                         return;
                     };
                     let w = engine.shaper().measure(label, &st).width;
@@ -1234,6 +1283,15 @@ impl EditorView {
                             0.0,
                             theme.accent.to_packed(),
                         );
+                        let check = style(size * 0.86, theme.background).with_weight(700.0);
+                        let m = engine.measure("✓", &check);
+                        engine.record(
+                            encoder,
+                            bx + (size - m.width) * 0.5,
+                            by + (size - m.height) * 0.5,
+                            "✓",
+                            &check,
+                        );
                     } else {
                         encoder.stroke_rrect(
                             bx,
@@ -1255,14 +1313,19 @@ impl EditorView {
                         top,
                         QUOTE_BAR_W,
                         lb.h,
-                        theme.muted.with_alpha(120).to_packed(),
+                        if self.settings.accent_quotes {
+                            theme.accent
+                        } else {
+                            theme.muted.with_alpha(120)
+                        }
+                        .to_packed(),
                     );
                 }
                 Some(Chrome::Fence) => {
-                    // The language is the fence's own info string (ADR-0022
-                    // `[INV-BLOCK-08]`), painted verbatim — never a lookup table
+                    // The language is the fence's own info string
+                    // (`[INV-BLOCK-08]`), painted verbatim — never a lookup table
                     // — as the badge in the card's header band.
-                    let label = block.shape().language(&block.text);
+                    let label = lb.proj.shape.language(&lb.key.src);
                     if !label.is_empty() {
                         let badge = style_mono(11.0, theme.muted.with_alpha(150));
                         let m = engine.measure(label, &badge);
@@ -1282,17 +1345,24 @@ impl EditorView {
                 }
                 None => {}
             },
-            Head::Gutter(_) | Head::Band(_) => {
+            Head::Band(_) => {
                 if lb.marker.is_empty() {
                     return;
                 }
                 // One pen for the painter, the caret and the pointer, so the
                 // three can never disagree about where the marker is
                 // (`[INV-BLOCK-11]`). A band sits inside the card's header.
-                let pen = lb.marker_pen(engine);
+                let pen = lb.text_x;
                 let y = lb.slot_line_top(top);
                 self.paint_slot_selection(encoder, engine, theme, lb, selection, pen, y, first_lh);
-                engine.record(encoder, pen, y, &lb.marker, &st);
+                let glyph_height = engine.measure(&lb.marker, &st).height;
+                engine.record(
+                    encoder,
+                    pen,
+                    y + (first_lh - glyph_height) * 0.5,
+                    &lb.marker,
+                    &st,
+                );
             }
         }
     }
@@ -1301,7 +1371,7 @@ impl EditorView {
     /// selection that includes marker bytes looks selected where they are drawn.
     ///
     /// `y` is the marker's own line top (the caller's, not `text_y_off`): a band
-    /// marker sits in the card's header, a gutter marker on the first body line.
+    /// marker sits in the card's header.
     #[allow(clippy::too_many_arguments)]
     fn paint_slot_selection(
         &self,
@@ -1364,216 +1434,134 @@ impl EditorView {
         let st = lb.marker_style(terse_render::Rgba::hex(0));
         let rel = (offset.clamp(lb.slot_src.start, lb.slot_src.end) - lb.slot_src.start)
             .min(lb.marker.len());
-        Some(lb.marker_pen(engine) + engine.shaper().x_for_byte(&lb.marker, rel, &st))
+        Some(lb.text_x + engine.shaper().x_for_byte(&lb.marker, rel, &st))
     }
 
     /// The offset a point at viewport `x` lands on, when it falls in the marker
     /// slot of a revealed head. `None` leaves the point to the content.
     fn slot_byte(&self, engine: &TextEngine, lb: &LaidBlock, x: f32) -> Option<usize> {
         lb.proj.head().outside_flow()?;
-        if x >= lb.text_x {
-            return None;
-        }
-        let st = lb.marker_style(terse_render::Rgba::hex(0));
-        let rel = engine
-            .shaper()
-            .byte_for_x(&lb.marker, (x - lb.marker_pen(engine)).max(0.0), &st)
-            .min(lb.marker.len());
-        Some(lb.slot_src.start + rel)
+        (x <= lb.text_x + lb.marker_width(engine)).then(|| self.band_byte(engine, lb, x))
     }
 
-    /// The x of display offset `at` within the laid line `[lo, hi)`, measured
-    /// through the same run split the painter uses — so a selection edge lands
-    /// exactly where a glyph boundary is, whatever the run's weight or family.
-    fn display_x(
-        &self,
-        engine: &TextEngine,
-        lb: &LaidBlock,
-        lo: usize,
-        hi: usize,
-        at: usize,
-    ) -> f32 {
-        let at = at.clamp(lo, hi);
-        let Some(line_text) = lb.proj.text.get(lo..hi) else {
-            return 0.0;
+    fn display_x(&self, engine: &TextEngine, lb: &LaidBlock, line: &VisualLine, at: usize) -> f32 {
+        let at = at.clamp(line.lo, line.hi);
+        let Some(run) = line
+            .pieces
+            .iter()
+            .find(|p| p.bytes.end > at)
+            .or_else(|| line.pieces.last())
+        else {
+            return 0.;
         };
-        let mut x = 0.0;
-        for it in line_items(&lb.proj, lo, hi) {
-            if at <= it.s {
-                break;
-            }
-            let Some(seg) = line_text.get(it.s..it.e) else {
-                continue;
-            };
-            let st = item_style(lb, terse_render::Rgba::hex(0), &it);
-            if at >= it.e {
-                x += engine.shaper().measure(seg, &st).width;
-            } else {
-                x += engine.shaper().x_for_byte(seg, at - it.s, &st);
-                break;
-            }
-        }
-        x
+        let st = item_style(lb, terse_render::Rgba::hex(0), &lb.runs[run.style_index]);
+        run.x + engine.caret_x(&lb.proj.text[run.bytes.clone()], at - run.bytes.start, &st)
     }
 
-    /// The **display** offset for `x` within the laid line `[lo, hi)` — the
-    /// inverse of [`Self::display_x`], measured through the same run split.
     fn display_byte(
         &self,
         engine: &TextEngine,
         lb: &LaidBlock,
-        lo: usize,
-        hi: usize,
+        line: &VisualLine,
         x: f32,
     ) -> usize {
-        let Some(line_text) = lb.proj.text.get(lo..hi) else {
-            return lo;
+        let Some(run) = line
+            .pieces
+            .iter()
+            .find(|p| p.x + p.metrics.width > x)
+            .or_else(|| line.pieces.last())
+        else {
+            return line.lo;
         };
-        let mut acc = 0.0;
-        for it in line_items(&lb.proj, lo, hi) {
-            if it.s >= it.e {
-                continue;
-            }
-            let Some(seg) = line_text.get(it.s..it.e) else {
-                continue;
-            };
-            let st = item_style(lb, terse_render::Rgba::hex(0), &it);
-            let w = engine.shaper().measure(seg, &st).width;
-            if x < acc + w {
-                return lo + it.s + engine.shaper().byte_for_x(seg, x - acc, &st);
-            }
-            acc += w;
-        }
-        hi
+        let st = item_style(lb, terse_render::Rgba::hex(0), &lb.runs[run.style_index]);
+        run.bytes.start + engine.caret_byte(&lb.proj.text[run.bytes.clone()], x - run.x, &st)
     }
 
-    #[allow(clippy::too_many_arguments)] // see paint()
-    fn paint_line_selection(
-        &self,
-        encoder: &mut Encoder,
-        theme: Theme,
-        engine: &TextEngine,
-        _block: &Block,
-        sel: Selection,
-        fully_selected: bool,
-        lb: &LaidBlock,
-        lo: &usize,
-        hi: &usize,
-        x: f32,
-        y: f32,
-        lh: f32,
-    ) {
-        if sel.is_caret() {
-            return;
-        }
-        // Only the focused block's lines can be inside the selection on the
-        // single-block fast path; multi-block selection highlights whole lines.
-        let color = theme.selection.to_packed();
-        if sel.anchor.block == sel.focus.block && sel.focus.block == lb.id {
-            let (a, b) =
-                if (sel.anchor.offset, sel.focus.offset) <= (sel.focus.offset, sel.anchor.offset) {
-                    (sel.anchor.offset, sel.focus.offset)
-                } else {
-                    (sel.focus.offset, sel.anchor.offset)
-                };
-            // Doc offsets → display space (revealed delimiters are covered by
-            // the highlight too, as in Typora).
-            let (a, b) = (lb.to_layout_caret(a), lb.to_layout_caret(b));
-            let line_lo = *lo;
-            let line_hi = *hi;
-            if a <= line_hi && b >= line_lo {
-                let start = a.max(line_lo);
-                let end = b.min(line_hi);
-                // Measure through the *run split*, not with one style: a bold or
-                // mono run is wider than body text, so a single-style measure
-                // would drift from the glyphs it is highlighting.
-                let x0 = self.display_x(engine, lb, *lo, *hi, start);
-                let x1 = self.display_x(engine, lb, *lo, *hi, end);
-                encoder.fill_rect(x + x0, y, (x1 - x0).max(2.0), lh, color);
-            }
-        } else if fully_selected || lb.id == sel.anchor.block || lb.id == sel.focus.block {
-            // Whole-line highlight on the anchor/focus edge lines, and on
-            // every line of blocks fully inside a multi-block selection.
-            let width = lb.lines.first().map(|l| l.2).unwrap_or(0.0);
-            encoder.fill_rect(x, y, width.max(2.0), lh, color);
-        }
-    }
-
-    /// Draw a line's text, splitting it into marked runs and (when
-    /// revealed) virtual delimiter runs. `lo`/`hi` are expanded-line bytes.
-    #[allow(clippy::too_many_arguments)] // see paint()
-    fn draw_marked(
+    #[allow(clippy::too_many_arguments)]
+    fn paint_line(
         &self,
         encoder: &mut Encoder,
         engine: &TextEngine,
         theme: Theme,
-        block: &Block,
-        lo: usize,
-        hi: usize,
-        x: f32,
-        y: f32,
         lb: &LaidBlock,
-        base_color: terse_render::Rgba,
+        line: &VisualLine,
+        top: f32,
+        selected: Option<Selection>,
+        composing: bool,
     ) {
-        let Some(line_text) = lb.text(block).get(lo..hi) else {
-            return;
-        };
-        let mut pen_x = x;
-        for it in line_items(&lb.proj, lo, hi) {
-            if it.s >= it.e {
-                continue;
-            }
-            let Some(seg_text) = line_text.get(it.s..it.e) else {
-                continue;
-            };
-            if it.delimiter {
-                // Source delimiters paint as quiet scaffolding: muted,
-                // regular weight, never mono (Typora dims the syntax).
-                let st = style(lb.size, theme.muted);
-                engine.record(encoder, pen_x, y, seg_text, &st);
-                pen_x += engine.shaper().measure(seg_text, &st).width;
-                continue;
-            }
+        for run in &line.pieces {
+            let it = &lb.runs[run.style_index];
+            let x = lb.text_x + run.x;
+            let y = top + line.baseline - run.metrics.baseline;
+            let width = run.metrics.width;
+            let text = &lb.proj.text[run.bytes.clone()];
             let link = it.kinds.contains(&SpanKind::Link);
-            let color = if link { theme.accent } else { base_color };
-            let st = compose_style(lb.size, color, &it.kinds, lb.weight);
-            engine.record(encoder, pen_x, y, seg_text, &st);
-            let w = engine.shaper().measure(seg_text, &st).width;
-            // strikethrough
-            if it.kinds.contains(&SpanKind::Strike) {
-                encoder.fill_rect(
-                    pen_x,
-                    y + lb.size * 0.58,
-                    w,
-                    1.25,
-                    theme.muted.with_alpha(210).to_packed(),
-                );
-            }
-            // inline code background (softly rounded, padded)
-            if it.kinds.contains(&SpanKind::Code) {
+            let image = it.kinds.contains(&SpanKind::Image);
+            let color = if it.delimiter {
+                theme.muted
+            } else if link || image {
+                theme.accent
+            } else if lb.proj.shape.kind == BlockKind::Quote {
+                theme.text_secondary
+            } else {
+                theme.text
+            };
+            let st = item_style(lb, color, it);
+            if it.kinds.contains(&SpanKind::Code) || (image && !it.delimiter) {
                 encoder.fill_rrect(
-                    pen_x - 2.0,
+                    x - 1.5,
                     y,
-                    w + 4.0,
-                    lb.size * 1.3,
-                    CornerRadii::uniform(3.0),
-                    0.0,
+                    width + 3.,
+                    run.metrics.height,
+                    CornerRadii::uniform(3.),
+                    0.,
                     theme.code_bg.to_packed(),
                 );
-                // redraw glyph over the bg
-                engine.record(encoder, pen_x, y, seg_text, &st);
             }
-            // link underline
-            if link {
+            if let Some(sel) = selected.filter(|s| !s.is_caret()) {
+                let lo = lb.to_layout_caret(sel.anchor.offset).max(run.bytes.start);
+                let hi = lb.to_layout_caret(sel.focus.offset).min(run.bytes.end);
+                if lo < hi {
+                    let (sy, h, fill) = if composing {
+                        (top + line.height - 2., 1.5, theme.accent)
+                    } else {
+                        (top, line.height, theme.selection)
+                    };
+                    for rect in engine.selection_ranges(
+                        text,
+                        lo - run.bytes.start,
+                        hi - run.bytes.start,
+                        &st,
+                    ) {
+                        encoder.fill_rect(
+                            x + rect.x0,
+                            sy,
+                            (rect.x1 - rect.x0).max(1.),
+                            h,
+                            fill.to_packed(),
+                        );
+                    }
+                }
+            }
+            engine.record(encoder, x, y, text, &st);
+            if it.kinds.contains(&SpanKind::Strike) {
                 encoder.fill_rect(
-                    pen_x,
-                    y + lb.size * 1.08,
-                    w,
-                    1.2,
-                    theme.accent.with_alpha(170).to_packed(),
+                    x,
+                    top + line.baseline - lb.size * 0.32,
+                    width,
+                    1.25,
+                    theme.muted.to_packed(),
                 );
             }
-            pen_x += w;
+            if link {
+                encoder.fill_rect(
+                    x,
+                    top + line.baseline + 2.,
+                    width,
+                    1.,
+                    theme.accent.to_packed(),
+                );
+            }
         }
     }
 }
@@ -1582,10 +1570,9 @@ impl EditorView {
 // Style helpers
 // ---------------------------------------------------------------------------
 
-/// One drawable piece of a laid line, in display, line-relative bytes.
-#[derive(Debug)]
+/// One style run, ending at a projected paragraph byte boundary.
+#[derive(Debug, Clone)]
 struct DrawItem {
-    s: usize,
     e: usize,
     kinds: Vec<SpanKind>,
     delimiter: bool,
@@ -1594,7 +1581,7 @@ struct DrawItem {
 /// Split a laid line's display bytes into runs of constant styling, using the
 /// block's projection.
 ///
-/// Three run classes exist and must never bleed into one another:
+/// Two run classes exist and must never bleed into one another:
 /// - **scaffolding** — the block's indent/marker bytes and the delimiters of
 ///   *revealed* atoms: dim, never content (`revealed ⇒ scaffolding`);
 /// - **content** — everything else, carrying the span kinds that style it.
@@ -1606,85 +1593,81 @@ fn line_items(proj: &Projection, lo: usize, hi: usize) -> Vec<DrawItem> {
     if lo >= hi {
         return Vec::new();
     }
-    // Boundaries: revealed delimiters' edges, plus the scaffold ranges.
-    let mut points: Vec<usize> = vec![lo, hi];
-    for v in proj.display_spans() {
-        if let Some(r) = &v.open {
-            points.push(r.start);
-            points.push(r.end);
-        }
-        points.push(v.inner.start);
-        points.push(v.inner.end);
-        if let Some(r) = &v.close {
-            points.push(r.start);
-            points.push(r.end);
-        }
-    }
-    for r in proj.scaffold_display_ranges() {
-        points.push(r.start);
-        points.push(r.end);
-    }
-    points.sort_unstable();
-    points.dedup();
-
-    let bounds: Vec<usize> = points
+    // The scanner emits disjoint atoms. Sort syntax and styled interiors once,
+    // then fill the intervening plain text. No span scans during paint.
+    let mut ranges: Vec<_> = proj
+        .scaffold_display_ranges()
         .into_iter()
-        .filter(|p| *p >= lo && *p <= hi)
+        .map(|r| (r, None))
+        .chain(
+            proj.display_spans()
+                .into_iter()
+                .map(|v| (v.inner, Some(v.kind))),
+        )
         .collect();
-    let mut items: Vec<DrawItem> = Vec::with_capacity(bounds.len().saturating_sub(1));
-    for pair in bounds.windows(2) {
-        let (a, b) = (pair[0], pair[1]);
+    ranges.sort_unstable_by_key(|(r, _)| r.start);
+    let mut items = Vec::new();
+    let mut at = lo;
+    for (r, kind) in ranges {
+        let a = r.start.max(lo);
+        let b = r.end.min(hi);
         if a >= b {
             continue;
         }
-        let scaffolding = proj.is_scaffolding(a);
-        let kinds = if scaffolding {
-            Vec::new()
-        } else {
-            proj.kinds_in_range(a, b)
-        };
+        if at < a {
+            items.push(DrawItem {
+                e: a - lo,
+                kinds: vec![],
+                delimiter: false,
+            })
+        }
         items.push(DrawItem {
-            s: a - lo,
             e: b - lo,
-            kinds,
-            delimiter: scaffolding,
+            kinds: kind.into_iter().collect(),
+            delimiter: kind.is_none(),
         });
+        at = b;
     }
-    if items.is_empty() {
+    if at < hi {
         items.push(DrawItem {
-            s: 0,
             e: hi - lo,
-            kinds: proj.kinds_in_range(lo, hi),
+            kinds: vec![],
             delimiter: false,
-        });
+        })
     }
     items
 }
 
-/// The style an item is drawn and measured with (colour is irrelevant for
-/// measurement; width only follows family/size/weight).
+fn run_style(
+    size: f32,
+    weight: f32,
+    literal: bool,
+    base: terse_render::Rgba,
+    it: &DrawItem,
+) -> terse_render::text::Style {
+    if literal {
+        style_mono(size, base).with_weight(weight)
+    } else if it.delimiter {
+        style(size, base)
+    } else {
+        compose_style(size, base, &it.kinds, weight)
+    }
+}
+
 fn item_style(
     lb: &LaidBlock,
     base: terse_render::Rgba,
     it: &DrawItem,
 ) -> terse_render::text::Style {
-    if it.delimiter {
-        style(lb.size, base)
-    } else {
-        compose_style(lb.size, base, &it.kinds, lb.weight)
-    }
+    run_style(lb.size, lb.weight, lb.proj.shape.literal, base, it)
 }
 
 /// Which laid line of `lb` does `offset` (block-absolute byte) fall on?
-/// Matches the caret-paint predicate: the first line with `lo <= off <= hi`,
-/// so a caret exactly on a wrap boundary belongs to the earlier line.
+/// Return the upstream line. `caret_line` resolves shared soft-wrap edges.
 fn line_index_of(lb: &LaidBlock, offset: usize) -> usize {
-    for (i, (lo, hi, _, _)) in lb.lines.iter().enumerate() {
-        if *lo <= offset && offset <= *hi {
-            return i;
-        }
-    }
-    lb.lines.len().saturating_sub(1)
+    lb.lines
+        .partition_point(|l| l.hi < offset)
+        .min(lb.lines.len().saturating_sub(1))
 }
 
 /// The horizontal geometry of one block: three columns in viewport space, plus
@@ -1696,10 +1679,8 @@ fn line_index_of(lb: &LaidBlock, offset: usize) -> usize {
 ///     │   indent column   │  marker slot │  content   │                    │
 /// ```
 ///
-/// The inputs are the derived kind, the indent level, the page and the **slot
-/// width**. Nothing about the selection or about *which state* the head is in
-/// reaches this function, so revealing a marker cannot move the content column —
-/// that is the whole mechanism behind `[INV-BLOCK-09]`.
+/// Preview columns include structural indentation and the ornament gutter.
+/// Editable line prefixes pass zero for both inputs.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct BlockColumns {
     indent_x: f32,
@@ -1743,14 +1724,18 @@ fn columns(
 /// * that width is `max(kind minimum, widest marker in the run + gap)`, so a
 ///   three-digit number or a multi-space `>   ` never overflows into the text;
 /// * the source marker exists whether or not it is shown, so the measurement is
-///   **reveal-invariant** — the same reason `[INV-BLOCK-09]` holds.
+///   stable for neighbouring preview rows as the caret moves.
 ///
 /// Every kind that owns no gutter gets `0.0`.
+#[cfg(test)]
 fn slot_widths(engine: &TextEngine, doc: &Doc, body_px: f32) -> Vec<f32> {
-    let mut out = vec![0.0f32; doc.blocks.len()];
+    slot_widths_for(engine, &doc.blocks.iter().collect::<Vec<_>>(), body_px)
+}
+fn slot_widths_for(engine: &TextEngine, blocks: &[&Block], body_px: f32) -> Vec<f32> {
+    let mut out = vec![0.0f32; blocks.len()];
     let mut i = 0usize;
-    while i < doc.blocks.len() {
-        let shape = doc.blocks[i].shape();
+    while i < blocks.len() {
+        let shape = blocks[i].shape();
         let Some((minimum, family)) = slot_minimum(shape.kind) else {
             i += 1;
             continue;
@@ -1758,12 +1743,12 @@ fn slot_widths(engine: &TextEngine, doc: &Doc, body_px: f32) -> Vec<f32> {
         // Extend the run: same slot family, same indent, consecutive blocks.
         let mut end = i;
         let mut widest = 0.0f32;
-        while end < doc.blocks.len() {
-            let s = doc.blocks[end].shape();
+        while end < blocks.len() {
+            let s = blocks[end].shape();
             if slot_minimum(s.kind).map(|(_, f)| f) != Some(family) || s.indent != shape.indent {
                 break;
             }
-            widest = widest.max(marker_width(engine, &doc.blocks[end].text, &s, body_px));
+            widest = widest.max(marker_width(engine, &blocks[end].text, &s, body_px));
             end += 1;
         }
         let w = minimum.max(widest + MARKER_GAP);
@@ -1875,17 +1860,6 @@ fn scaffold_style(
     style(size_px, color).with_weight(weight)
 }
 
-fn text_color_for(theme: Theme, block: &Block) -> terse_render::Rgba {
-    match block.kind() {
-        BlockKind::Quote => theme.muted,
-        BlockKind::Code => theme.muted,
-        // Math source renders in the reading colour (it is content, not
-        // scaffolding) but keeps the literal-block chrome.
-        BlockKind::Math => theme.text,
-        _ => theme.text,
-    }
-}
-
 fn compose_style(
     size_px: f32,
     base: terse_render::Rgba,
@@ -1914,6 +1888,52 @@ fn compose_style(
     st
 }
 
+/// Collect managed `blob://` image hashes referenced in `block` along with
+/// their currently known natural pixel dimensions.
+fn block_image_dims(
+    block: &Block,
+    shape: &BlockShape,
+    known: &HashMap<BlobHash, (u32, u32)>,
+) -> Vec<(BlobHash, Option<(u32, u32)>)> {
+    if shape.literal || !block.text.contains("![") {
+        return Vec::new();
+    }
+    let content = block.text.get(shape.content.clone()).unwrap_or("");
+    let mut out = Vec::new();
+    for span in terse_editor::span::scan(content) {
+        if span.kind == SpanKind::Image {
+            if let Some(hash) = span.url.as_deref().and_then(BlobHash::from_uri) {
+                let dims = known.get(&hash).copied();
+                out.push((hash, dims));
+            }
+        }
+    }
+    out
+}
+
+/// Fit an image of natural size `dims` inside `max_w` × [`IMAGE_MAX_H`],
+/// preserving aspect ratio and never upscaling tiny icons.
+fn fit_image_box(dims: Option<(u32, u32)>, max_w: f32) -> (f32, f32) {
+    let max_w = max_w.max(48.0);
+    let Some((nw, nh)) = dims.filter(|&(w, h)| w > 0 && h > 0) else {
+        let w = IMAGE_PLACEHOLDER_W.min(max_w);
+        let h = IMAGE_PLACEHOLDER_H * (w / IMAGE_PLACEHOLDER_W);
+        return (w, h);
+    };
+    let (mut w, mut h) = (nw as f32, nh as f32);
+    if w > max_w {
+        let s = max_w / w;
+        w = max_w;
+        h *= s;
+    }
+    if h > IMAGE_MAX_H {
+        let s = IMAGE_MAX_H / h;
+        h = IMAGE_MAX_H;
+        w *= s;
+    }
+    (w.max(24.0), h.max(24.0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1934,7 +1954,7 @@ mod tests {
         viewport: (f32, f32),
     ) {
         let mut encoder = optics_gfx::Encoder::new().expect("encoder");
-        let _ = view.paint(
+        view.paint(
             &mut encoder,
             engine,
             Theme::light(),
@@ -1946,6 +1966,206 @@ mod tests {
             viewport.1,
             17.0,
         );
+    }
+
+    #[test]
+    fn typography_changes_reflow_without_changing_source_positions() {
+        let (engine, _device, ed, mut view) = laid_out(&["# Title", "Body"]).unwrap();
+        let doc = ed.doc();
+        let pos = Position::new(doc.blocks[1].id, 2);
+        paint_frame(&mut view, &engine, doc, pos, (1200., 700.));
+        let (width, title, body) = (
+            view.page_w,
+            view.blocks[0].size,
+            view.blocks[1].lines[0].height,
+        );
+        view.configure(terse_store::Settings {
+            wide_page: true,
+            compact_headings: true,
+            line_height: 2.,
+            ..Default::default()
+        });
+        paint_frame(&mut view, &engine, doc, pos, (1200., 700.));
+        assert!(view.page_w > width);
+        assert!(view.blocks[0].size < title);
+        assert!(view.blocks[1].lines[0].height > body);
+        let (x, y, _, h) = view.caret_rect().unwrap();
+        assert_eq!(view.hit_test(&engine, doc, x, y + h / 2.).unwrap().0, pos);
+    }
+
+    #[test]
+    fn soft_wrap_has_two_distinct_reachable_caret_positions() {
+        let (engine, _device, ed, mut view) =
+            laid_out(&["alpha beta gamma delta epsilon zeta eta theta"]).unwrap();
+        let doc = ed.doc();
+        let id = doc.blocks[0].id;
+        let size = (176., 320.);
+        paint_frame(&mut view, &engine, doc, Position::new(id, 0), size);
+        let lb = &view.blocks[0];
+        let (lo, hi, lh) = (lb.lines[1].lo, lb.lines[1].hi, lb.lines[1].height);
+        assert_eq!(lo, lb.lines[0].hi, "{:?}", lb.lines);
+        let start = Position::new(id, lo);
+        let x = lb.text_x;
+        let y = lb.y + lb.lines[0].height + lh * 0.5;
+        assert_eq!(view.hit_test(&engine, doc, x, y), Some((start, false)));
+        assert_eq!(
+            view.hit_test(&engine, doc, x + 500., y - lh),
+            Some((start, true))
+        );
+        assert_eq!(view.visual_line_range(doc, start), Some((lo, hi)));
+        paint_frame(&mut view, &engine, doc, start, size);
+        let (cx, cy, _, _) = view.caret_rect().unwrap();
+        assert_eq!(cx, x);
+        view.set_upstream(true);
+        paint_frame(&mut view, &engine, doc, start, size);
+        let (ex, ey, _, _) = view.caret_rect().unwrap();
+        assert!(ex > cx && ey < cy);
+        assert_eq!(view.visual_line_range(doc, start), Some((0, lo)));
+    }
+
+    #[test]
+    fn every_grapheme_has_geometry_after_wrapping_and_reveal() {
+        use terse_editor::editor::Dir;
+        let texts = [
+            "# 中文 **粗体** hello world  你好 1234567 中文",
+            "- [ ] \u{1F469}\u{200D}\u{1F4BB}  e\u{301}  \nnext\n\nlast\n",
+            "```rust\nlet foo = 10;\n\nfoo\n```",
+            "hello   ",
+        ];
+        let (engine, _device, ed, mut view) = laid_out(&texts).unwrap();
+        for block in &ed.doc().blocks {
+            let mut offset = 0;
+            loop {
+                let pos = Position::new(block.id, offset);
+                paint_frame(&mut view, &engine, ed.doc(), pos, (180., 115.));
+                let Some((x, y, _, h)) = view.caret_rect() else {
+                    panic!(
+                        "missing caret at {pos:?} {:?}",
+                        view.blocks
+                            .iter()
+                            .find(|b| b.id == pos.block)
+                            .unwrap()
+                            .lines
+                    )
+                };
+                assert!(
+                    (0.0..180.0).contains(&x) && y >= 0. && y + h <= 115.01,
+                    "{pos:?} rect {x} {y} {h}"
+                );
+                if offset == block.text.len() {
+                    break;
+                }
+                offset = Editor::move_offset(&block.text, offset, Dir::Right);
+            }
+        }
+    }
+
+    #[test]
+    fn scroll_follows_a_jump_before_culling_but_respects_manual_scrolling() {
+        let (engine, _device, ed, mut view) = laid_out(&["some text"; 80]).unwrap();
+        let end = Position::new(BlockId(80), 9);
+        paint_frame(&mut view, &engine, ed.doc(), end, (300., 120.));
+        let (_, y, _, h) = view.caret_rect().unwrap();
+        assert!(view.scroll_offset() > 1000. && y >= 0. && y + h <= 120.);
+        view.scroll_by(10000.);
+        paint_frame(&mut view, &engine, ed.doc(), end, (300., 120.));
+        assert_eq!(view.scroll_offset(), 0.);
+        paint_frame(
+            &mut view,
+            &engine,
+            ed.doc(),
+            Position::new(BlockId(79), 0),
+            (300., 120.),
+        );
+        assert!(view.scroll_offset() > 1000.);
+    }
+
+    #[test]
+    fn preedit_replaces_backward_selection_without_mutating_the_document() {
+        let (engine, _device, ed, mut view) =
+            laid_out(&["start A", "**middle**", "B end"]).unwrap();
+        let sel = Selection {
+            anchor: Position::new(BlockId(3), 1),
+            focus: Position::new(BlockId(1), 6),
+        };
+        for input in [Some(("中文输入法测试", 6)), None] {
+            let mut encoder = Encoder::new().unwrap();
+            view.paint(
+                &mut encoder,
+                &engine,
+                Theme::light(),
+                ed.doc(),
+                Some(sel.focus),
+                sel,
+                input,
+                150.,
+                240.,
+                17.,
+            );
+            if input.is_some() {
+                assert_eq!(view.blocks.len(), 1);
+                assert_eq!(view.blocks[0].proj.text, "start 中文输入法测试 end");
+                assert!(view.blocks[0].lines.len() > 1);
+                assert!(view.caret_rect().is_some());
+            } else {
+                assert_eq!(view.blocks.len(), 3);
+                assert_eq!(view.blocks[1].proj.text, "**middle**");
+                let coverage = sel.coverage(ed.doc());
+                let offsets: Vec<_> = ed
+                    .doc()
+                    .blocks
+                    .iter()
+                    .enumerate()
+                    .map(|(i, b)| {
+                        let s = coverage(i, b).unwrap();
+                        (s.anchor.offset, s.focus.offset)
+                    })
+                    .collect();
+                assert_eq!(offsets, [(6, 7), (0, 10), (0, 1)]);
+            }
+        }
+        assert_eq!(ed.doc().blocks[0].text, "start A");
+        assert_eq!(ed.doc().blocks[2].text, "B end");
+    }
+
+    #[test]
+    fn moving_within_an_atom_reuses_the_actual_wrapped_lines() {
+        let (engine, _device, ed, mut view) = laid_out(&["**alpha**"]).unwrap();
+        let ptr = view.blocks[0].lines.as_ptr();
+        paint_frame(
+            &mut view,
+            &engine,
+            ed.doc(),
+            Position::new(BlockId(1), 4),
+            (640., 240.),
+        );
+        assert_eq!(view.blocks[0].lines.as_ptr(), ptr);
+    }
+
+    #[test]
+    fn wrapped_line_coordinates_use_the_local_run_origin() {
+        let (engine, _device, ed, mut view) =
+            laid_out(&["one two three four five six seven eight nine ten eleven twelve"]).unwrap();
+        paint_frame(
+            &mut view,
+            &engine,
+            ed.doc(),
+            Position::new(BlockId(1), 0),
+            (170., 400.),
+        );
+        let b = &view.blocks[0];
+        for line in &b.lines[1..] {
+            let (lo, hi) = (line.lo, line.hi);
+            assert_eq!(view.display_x(&engine, b, line, lo), 0.);
+            for at in lo..hi {
+                let x = view.display_x(&engine, b, line, at);
+                assert_eq!(
+                    view.display_byte(&engine, b, line, x),
+                    at,
+                    "line {lo}..{hi} x={x}"
+                );
+            }
+        }
     }
 
     // -- incremental relayout (BlockKey) ----------------------------------
@@ -2220,9 +2440,9 @@ mod tests {
         assert_eq!(items.len(), 2, "expected [marker, content]: {items:?}");
         assert!(items[0].delimiter);
         assert!(items[0].kinds.is_empty());
-        assert_eq!((items[0].s, items[0].e), (0, 3)); // "## "
+        assert_eq!(items[0].e, 3); // "## "
         assert!(!items[1].delimiter, "content must not be dimmed");
-        assert_eq!((items[1].s, items[1].e), (3, 8)); // "Title"
+        assert_eq!(items[1].e, 8); // "Title"
     }
 
     /// `concealed ⇒ chrome`: the concealed marker leaves no run behind, and the
@@ -2241,13 +2461,11 @@ mod tests {
     /// revealed marker are mutually exclusive by construction.
     #[test]
     fn chrome_and_revealed_marker_are_mutually_exclusive() {
-        // `- ` is `0..2`, so a caret touching it (0, 1, 2) reveals it; a caret
-        // deeper in the content has moved past the marker.
-        for off in 0..=2 {
+        for off in 0..=3 {
             let p = proj("- x", Some(caret(off)));
             assert_eq!(p.chrome(), None, "revealed marker must not offer chrome");
         }
-        assert_eq!(proj("- x", Some(caret(3))).chrome(), Some(Chrome::Bullet));
+
         assert_eq!(proj("- x", None).chrome(), Some(Chrome::Bullet));
     }
 
@@ -2258,53 +2476,65 @@ mod tests {
         assert_eq!(shape.language(src), "c++");
     }
 
-    // -- the marker slot (ADR-0024) ----------------------------------------
+    // -- the marker slot ---------------------------------------------------
 
-    /// **The reported defect.** A revealed gutter marker must not shift the
-    /// content: the slot is sized from the kind, not from the marker, so `•` and
-    /// `- ` occupy one box and `text_x` never moves.
     #[test]
-    fn revealing_a_gutter_marker_keeps_the_content_column_fixed() {
-        for src in [
-            "- item",
-            "* item",
-            "1. item",
-            "12. item",
-            "- [ ] item",
-            "- [x] item",
+    fn active_prefix_uses_plain_text_geometry_even_next_to_wider_markers() {
+        let texts = [
+            "- dfsdf",
+            "- [x] task",
+            "123. number",
             "> quote",
+            "## heading",
             "  - nested",
-            "    - deeper",
-        ] {
-            let idle = proj(src, None);
-            let focused = proj(src, Some(caret(0)));
-            assert_eq!(
-                idle.text, focused.text,
-                "{src}: the content flow must be reveal-invariant"
-            );
-            assert_eq!(idle.slot(), Slot::Gutter, "{src}");
+        ];
+        let (engine, _device, ed, mut view) = laid_out(&texts).unwrap();
+        for block in &ed.doc().blocks {
+            let pos = Position::new(block.id, block.text.len());
+            paint_frame(&mut view, &engine, ed.doc(), pos, (640., 480.));
+            for lb in &view.blocks {
+                if lb.id != block.id {
+                    assert!(!lb.proj.head().revealed());
+                    continue;
+                }
+                assert_eq!(lb.text_x, view.page_x);
+                assert_eq!(lb.key.avail, view.page_w);
+                assert_eq!(lb.proj.text, block.text);
+                assert_eq!(lb.proj.slot(), Slot::Flow);
+                let end = block.shape().head().end;
+                let expected = engine
+                    .measure(&block.text[..end], &style(lb.size, Theme::light().muted))
+                    .width;
+                assert!((view.line_x(&engine, lb, 0, end) - expected).abs() < 0.01);
+            }
         }
     }
 
-    /// The columns are a function of the kind, the indent and the page — the
-    /// marker text and the selection are not inputs, so no reveal can move them
-    /// (`[INV-BLOCK-09]`). This is the mechanism, not a coincidence of call
-    /// order.
     #[test]
-    fn the_columns_do_not_depend_on_the_marker_or_the_selection() {
-        for (src, indent) in [("- item", 0u8), ("12. item", 0), ("  - nested", 1)] {
-            let idle = proj(src, None);
-            let focused = proj(src, Some(caret(0)));
-            // Both states derive the same kind and indent, hence the same
-            // columns, from the same source.
-            assert_eq!(idle.shape.kind, focused.shape.kind);
-            assert_eq!(idle.shape.indent, indent);
-            let cols = columns(idle.shape.kind, indent, false, LIST_GUTTER, 0.0, 680.0);
-            assert!(cols.text_x > cols.marker_x, "{src}");
-            assert_eq!(
-                cols.marker_x, cols.indent_x,
-                "{src}: a gutter hugs the indent"
+    fn source_line_reveal_survives_soft_wrap_and_stops_at_newline() {
+        let src = "- abc def ghi jkl mno pqr\ncontinuation";
+        let (engine, _device, ed, mut view) = laid_out(&[src]).unwrap();
+        for (off, shown) in [
+            (0, true),
+            (src.find('\n').unwrap(), true),
+            (src.len(), false),
+            (5, true),
+        ] {
+            paint_frame(
+                &mut view,
+                &engine,
+                ed.doc(),
+                Position::new(BlockId(1), off),
+                (150., 320.),
             );
+            let lb = &view.blocks[0];
+            assert!(lb.lines.len() > 2);
+            assert_eq!(lb.proj.head().revealed(), shown);
+            assert_eq!(
+                lb.proj.chrome(),
+                if shown { None } else { Some(Chrome::Bullet) }
+            );
+            assert_eq!(lb.text_x == view.page_x, shown);
         }
     }
 
@@ -2384,40 +2614,13 @@ mod tests {
         TextEngine::new(&device).ok()
     }
 
-    /// A quote's `>` must land on the bar's own x: the ornament hugs the left
-    /// margin, so the marker is left-aligned there. If the slot were padded out
-    /// to the marker's width the bar and the `>` would sit in different places,
-    /// and revealing a quote would still jump.
     #[test]
-    fn a_quote_marker_lands_on_the_bar_it_replaces() {
-        let Some(engine) = engine() else { return };
-        let texts = ["> quoted text"];
-        let doc = doc_of(&texts);
-        let w = slot_widths(&engine, &doc, 17.0);
-        let cols = columns(BlockKind::Quote, 0, false, w[0], 24.0, 680.0);
-        let ed = doc_of_editor(&texts);
-        let (_, _, _, view) = laid_out(&texts).expect("layout");
-
-        let lb = &view.blocks[0];
-        assert_eq!(lb.text_x, cols.text_x);
-        assert_eq!(lb.marker_x, cols.marker_x);
-
-        // Revealed: the pen is the slot's left edge, i.e. the bar's x.
-        let revealed = Projection::of(
-            &ed.doc().blocks[0],
-            Some(Selection::caret(Position::new(BlockId(1), 0))),
-        );
-        assert!(matches!(revealed.head(), Head::Gutter(_)));
-        let pen = lb.marker_pen(&engine);
-        assert!(
-            (pen - cols.marker_x).abs() < 0.01,
-            "the `>` must sit on the bar's x ({} vs {})",
-            pen,
-            cols.marker_x
-        );
-        // Concealed: the bar is painted at that same x.
-        let bar_x = lb.marker_x;
-        assert!((bar_x - pen).abs() < 0.01);
+    fn quote_reveals_its_prefix_at_the_end_of_the_line() {
+        let src = "> quoted text";
+        let p = proj(src, Some(caret(src.len())));
+        assert_eq!(p.head(), &Head::Flow(0..2));
+        assert_eq!(p.text, src);
+        assert_eq!(proj(src, None).chrome(), Some(Chrome::QuoteBar));
     }
 
     /// A run of list items shares one gutter, sized from the **widest source
@@ -2479,57 +2682,77 @@ mod tests {
         }
     }
 
-    /// The vertical-motion goal column is viewport x, so crossing into a block
-    /// with a different content column (an indent, a gutter, a card's padding)
-    /// does not slide the caret sideways. A block-relative goal would add the
-    /// column difference on every crossing.
     #[test]
-    fn vertical_motion_keeps_the_caret_column_across_different_content_columns() {
-        // A wide line first, then blocks whose content columns differ from it and
-        // from each other, so the caret has room to keep its column.
-        let texts = [
-            "top level line with plenty of words",
-            "  - nested item with plenty of words",
-            "- bullet item with plenty of words",
-        ];
-        let Some((engine, _device, ed, view)) = laid_out(&texts) else {
-            return;
-        };
-
-        let cols: Vec<f32> = view.blocks.iter().map(|b| b.text_x).collect();
-        assert_eq!(cols.len(), 3, "{cols:?}");
-        assert!(
-            cols[0] != cols[1] && cols[1] != cols[2],
-            "the fixture must span different content columns: {cols:?}"
-        );
-
-        // Start in the middle of the top block's line, then walk down twice.
-        let mut pos = Position::new(BlockId(1), 12);
-        let lb = &view.blocks[0];
-        let line = line_index_of(lb, lb.to_layout_caret(pos.offset));
-        let start_x = lb.text_x + view.line_x(&engine, lb, line, pos.offset);
-        let mut goal: Option<f32> = None;
-
-        for step in 0..2 {
-            let (next, g) = view
-                .visual_vertical(&engine, ed.doc(), pos, false, goal)
-                .expect("a line below");
-            let tlb = view
-                .blocks
-                .iter()
-                .find(|b| b.id == next.block)
-                .expect("block");
-            let tline = line_index_of(tlb, tlb.to_layout_caret(next.offset));
-            let x = tlb.text_x + view.line_x(&engine, tlb, tline, next.offset);
-            assert!(
-                (x - start_x).abs() < 1.5,
-                "step {step}: the caret column slid from {start_x} to {x} \
-                 (content columns {cols:?})"
-            );
-            goal = Some(g);
+    fn arrow_up_from_an_empty_list_item_stays_after_the_prefix() {
+        let (engine, _device, ed, mut view) = laid_out(&["- sdfaf", "- sdfads", "- "]).unwrap();
+        let doc = ed.doc();
+        let mut pos = Position::new(BlockId(3), 2);
+        paint_frame(&mut view, &engine, doc, pos, (640., 240.));
+        let x = view.caret_rect().unwrap().0;
+        let mut goal = None;
+        for (up, id) in [(true, 2), (true, 1), (false, 2), (false, 3)] {
+            let (next, g, upstream) = view.visual_vertical(doc, pos, up, goal).unwrap();
+            assert_eq!(next, Position::new(BlockId(id), 2));
+            view.set_upstream(upstream);
+            paint_frame(&mut view, &engine, doc, next, (640., 240.));
+            assert!((view.caret_rect().unwrap().0 - x).abs() < 0.01);
             pos = next;
+            goal = Some(g);
         }
-        assert_ne!(pos.block, BlockId(1), "the caret must have crossed a block");
+    }
+
+    #[test]
+    fn source_columns_survive_preview_short_rows_unicode_and_fences() {
+        let texts = [
+            "  - a",
+            "中",
+            "",
+            "> 👩‍💻éz",
+            "**bold**",
+            "# title",
+            "```rust\ne\u{301}中ab\n```",
+        ];
+        let (engine, _device, ed, mut view) = laid_out(&texts).unwrap();
+        let mut pos = Position::new(BlockId(1), 4);
+        let mut goal = None;
+        for (block, offset) in [
+            (2, 3),
+            (3, 0),
+            (4, "> 👩‍💻é".len()),
+            (5, 4),
+            (6, 4),
+            (7, 4),
+            (7, "```rust\ne\u{301}中ab".len()),
+            (7, texts[6].len()),
+        ] {
+            paint_frame(&mut view, &engine, ed.doc(), pos, (640., 240.));
+            let (next, g, upstream) = view.visual_vertical(ed.doc(), pos, false, goal).unwrap();
+            assert_eq!(next, Position::new(BlockId(block), offset));
+            view.set_upstream(upstream);
+            pos = next;
+            goal = Some(g);
+        }
+    }
+
+    #[test]
+    fn source_wrap_boundaries_do_not_change_when_a_list_reveals() {
+        let (engine, _device, ed, mut view) =
+            laid_out(&["- alpha beta gamma delta epsilon zeta eta theta", "ab"]).unwrap();
+        let pos = Position::new(BlockId(2), 2);
+        paint_frame(&mut view, &engine, ed.doc(), pos, (174., 300.));
+        let rows = view.blocks[0].source_rows.clone();
+        assert!(rows.len() > 1);
+        let (next, goal, upstream) = view.visual_vertical(ed.doc(), pos, true, None).unwrap();
+        assert_eq!(next.offset, rows.last().unwrap().start + 2);
+        view.set_upstream(upstream);
+        paint_frame(&mut view, &engine, ed.doc(), next, (174., 300.));
+        assert_eq!(view.blocks[0].source_rows, rows);
+        assert_eq!(
+            view.visual_vertical(ed.doc(), next, false, Some(goal))
+                .unwrap()
+                .0,
+            pos
+        );
     }
 
     /// A different indent is a different run, so nesting still steps in by
@@ -2607,7 +2830,7 @@ mod tests {
     }
 
     /// A heading owns no gutter, so revealing its `# ` does reflow the line —
-    /// that is the documented trade-off (ADR-0024 §1). What must **not** happen is
+    /// that is the documented trade-off. What must **not** happen is
     /// an unbounded surprise: the block may gain a wrapped line, and that is it.
     /// This test pins the behaviour so the trade-off stays a known cost rather
     /// than a silent one, and so a future gutter-for-headings change is a
@@ -2663,12 +2886,19 @@ mod tests {
         let left = view
             .hit_test(&engine, ed.doc(), lb.text_x - 8.0, band_y)
             .expect("hit")
+            .0
             .offset;
         assert_eq!(left, head.start, "a click left of the band's text");
         // Right of the content column: the opening line's end.
         let right = view
-            .hit_test(&engine, ed.doc(), lb.text_x + 60.0, band_y)
+            .hit_test(
+                &engine,
+                ed.doc(),
+                lb.text_x + lb.marker_width(&engine) + 10.0,
+                band_y,
+            )
             .expect("hit")
+            .0
             .offset;
         assert_eq!(right, head.end, "a click past the band's text");
         // Both land within the head's inclusive touch range, so the click reveals
@@ -2689,56 +2919,35 @@ mod tests {
                 lb.y + lb.text_y_off + 4.0,
             )
             .expect("hit")
+            .0
             .offset;
         assert!(body >= lb.proj.shape.content.start, "{body}");
     }
 
-    /// A nested item's caret can sit in the indent's bytes (they are source), but
-    /// the *indent column* has no glyphs, so the caret collapses onto the marker's
-    /// start. What must not happen is the caret being unable to reach the indent
-    /// at all, or `Home` skipping past the marker into the content.
+    /// Each typed space is reachable, including the spaces before the marker.
     #[test]
-    fn a_nested_items_indent_is_reachable_and_collapses_onto_the_marker() {
-        let device = optics_gfx::Device::new(true, &[], &[], 0).expect("device");
-        let engine = TextEngine::new(&device).expect("engine");
-        let (_, _, ed, view) = laid_out(&["  - nested"]).expect("layout");
+    fn typed_indent_has_distinct_caret_stops() {
+        let (engine, _device, ed, view) = laid_out(&["  - nested"]).unwrap();
         let lb = &view.blocks[0];
-        assert_eq!(lb.proj.shape.indent, 1);
-
-        // Home on the first line reaches the block's own start (the indent).
-        let pos = Position::new(lb.id, 5);
-        let (lo, _hi) = view.visual_line_range(pos).expect("line");
-        assert_eq!(lo, 0, "Home must reach the indent, not the marker");
-
-        // A caret inside the indent has no column of its own: it draws at the
-        // marker's start, which is a real x inside the page column.
-        let revealed = Selection::caret(Position::new(lb.id, 0));
-        let mut view2 = EditorView::new();
-        view2.invalidate_layout();
-        let mut encoder = optics_gfx::Encoder::new().expect("encoder");
-        view2.paint(
-            &mut encoder,
-            &engine,
-            Theme::light(),
-            ed.doc(),
-            Some(Position::new(lb.id, 0)),
-            revealed,
-            None,
-            640.0,
-            240.0,
-            17.0,
+        assert_eq!(
+            view.visual_line_range(ed.doc(), Position::new(lb.id, 5))
+                .unwrap()
+                .0,
+            0
         );
-        let _ = encoder.finish();
-        let (cx, _cy, _w, _h) = view2.caret_rect().expect("caret rect");
-        let lb2 = &view2.blocks[0];
-        assert!(
-            cx >= lb2.marker_x && cx < lb2.text_x,
-            "the caret for an indent offset must sit in the marker slot \
-             ({} not in [{}, {}))",
-            cx,
-            lb2.marker_x,
-            lb2.text_x
-        );
+        let mut previous = -1.;
+        for off in 0..=4 {
+            let x = view.line_x(&engine, lb, 0, off);
+            assert!(x > previous);
+            assert_eq!(
+                view.hit_test(&engine, ed.doc(), lb.text_x + x, lb.y + 10.)
+                    .unwrap()
+                    .0
+                    .offset,
+                off
+            );
+            previous = x;
+        }
     }
 
     /// Kinds with no gutter get no slot at all, whatever their marker is.
@@ -2752,7 +2961,6 @@ mod tests {
 
     /// The gutter is measured from the **source** marker, which exists in both
     /// states — so a run's gutter is identical whether a block is focused or not.
-    /// This is `[INV-BLOCK-09]` at the level where a width is actually computed.
     #[test]
     fn the_gutter_is_independent_of_the_selection() {
         let Some(engine) = engine() else { return };
@@ -2762,10 +2970,11 @@ mod tests {
         let a = slot_widths(&engine, &doc, 17.0);
         let b = slot_widths(&engine, &doc, 17.0);
         assert_eq!(a, b);
-        // And the flow is reveal-invariant, so both states wrap to one column.
+        // Editing bypasses the preview gutter.
         let idle = proj(texts[1], None);
         let focused = proj(texts[1], Some(caret(0)));
-        assert_eq!(idle.text, focused.text);
+        assert_eq!(idle.text, "ten");
+        assert_eq!(focused.text, texts[1]);
     }
 
     /// A heading owns no slot, so its content starts at the indent column — and
@@ -2776,49 +2985,6 @@ mod tests {
         assert_eq!(cols.text_x, 0.0);
         assert_eq!(cols.marker_x, 0.0);
         assert_eq!(cols.avail, 680.0);
-    }
-
-    /// A gutter marker is right-aligned against the content column: its last
-    /// character sits where the ornament's right edge was, so the eye reads the
-    /// same gutter either way.
-    #[test]
-    fn the_slot_right_aligns_a_gutter_marker() {
-        let p = proj("- item", Some(caret(0)));
-        assert_eq!(
-            p.head(),
-            &Head::Gutter(terse_editor::projection::SourceRange(0..2))
-        );
-        let lb = LaidBlock {
-            id: BlockId(1),
-            y: 0.0,
-            h: 27.0,
-            marker_x: 0.0,
-            text_x: 20.0,
-            slot_src: 0..2,
-            marker: "-".into(),
-            band_h: 0.0,
-            text_y_off: 0.0,
-            lines: vec![(0, 4, 30.0, 27.0)],
-            size: 17.0,
-            weight: 400.0,
-            proj: p,
-            key: BlockKey {
-                src: "- item".into(),
-                kind: BlockKind::Bullet,
-                indent: 0,
-                literal: false,
-                sel: Some((0, 0)),
-                slot_w: 20.0,
-                text_x: 20.0,
-                avail: 660.0,
-                body_px: 17.0,
-                scale: 1.0,
-            },
-        };
-        // No engine in a unit test, so assert the geometry the pen is derived
-        // from: the slot's right edge is `text_x - MARKER_GAP`.
-        assert_eq!(lb.text_x - MARKER_GAP, 12.0);
-        assert_eq!(lb.marker, "-");
     }
 
     /// A container's opening line is not in the flow: the body keeps its
@@ -2838,16 +3004,7 @@ mod tests {
     }
 }
 
-/// End-to-end pixel proof of ADR-0024 `[INV-BLOCK-09]`: revealing a list marker
-/// must not move the text.
-///
-/// The unit tests above prove the *model* (the flow and the columns are
-/// reveal-invariant). This one proves the *pixels*: it paints the real view into
-/// a headless GPU surface twice — once with the caret on a marker (revealed),
-/// once with it in the content (concealed) — and compares the inked columns.
-///
-/// Skipped when no Vulkan device is available (the headless CI track), so it can
-/// never turn a machine without a GPU red.
+/// Compare active source lines on a real offscreen surface.
 #[cfg(test)]
 mod pixel_tests {
     use super::tests::{doc_of_editor, ink};
@@ -2965,54 +3122,21 @@ mod pixel_tests {
     }
 
     #[test]
-    fn revealing_a_list_marker_does_not_move_the_text_on_screen() {
-        let Some(device) = optics_gfx::Device::new(true, &[], &[], 0).ok() else {
-            eprintln!("no headless device: skipping the pixel test");
-            return;
-        };
-        let Ok(engine) = TextEngine::new(&device) else {
-            eprintln!("no text engine: skipping the pixel test");
-            return;
-        };
-
-        let texts = ["- fdsf", "- fdsaff", "- fdsf"];
-        // Caret on the last item's marker → its `- ` is revealed.
-        let revealed = frame(&device, &engine, &texts, 0).expect("revealed frame");
-        // Caret inside the last item's content → every marker is concealed.
-        let concealed = frame(&device, &engine, &texts, 5).expect("concealed frame");
-
-        let (a, b) = (ink(&revealed), ink(&concealed));
-        assert_ne!(
-            a, b,
-            "the frames are identical: the reveal did not happen, so the test proves nothing"
+    fn list_prefix_starts_where_a_plain_dash_starts() {
+        let device = optics_gfx::Device::new(true, &[], &[], 0).unwrap();
+        let engine = TextEngine::new(&device).unwrap();
+        let render = |src: &str, offset| ink(&frame(&device, &engine, &[src], offset).unwrap());
+        let plain = render("-", 1);
+        let entered = render("- dfsdf", 0);
+        let end = render("- dfsdf", 7);
+        assert_eq!(
+            entered, end,
+            "the prefix must stay visible throughout the line"
         );
-
-        let shown = line_extents(&a);
-        let idle = line_extents(&b);
-        assert_eq!(shown.len(), 3, "three list items were painted: {shown:?}");
-        assert_eq!(idle.len(), 3, "three list items were painted: {idle:?}");
-
-        // Every item's content ends at the same column in both frames. A reveal
-        // that let the marker into the flow would push its own line's text right.
-        for (i, (s, d)) in shown.iter().zip(&idle).enumerate() {
-            assert_eq!(
-                s.1, d.1,
-                "item {i}'s content moved on reveal ({} → {})",
-                d.1, s.1
-            );
-        }
-        // The revealed line is the last one: its gutter differs, its content does
-        // not — the ornament and the marker swap inside one box.
-        assert_ne!(
-            shown[2].0, idle[2].0,
-            "the revealed item's gutter should differ (a dim `- ` instead of a dot)"
-        );
+        assert_eq!(line_extents(&plain)[0].0, line_extents(&end)[0].0);
     }
 
-    /// The reported symptom, at the level the user saw it: a top-level item must
-    /// not start to *look* like a child of itself. Nested and top-level items keep
-    /// their own columns, so revealing the top-level marker cannot make its text
-    /// align with a nested item's.
+    /// Compare the same item with and without two real source spaces.
     #[test]
     fn revealing_a_top_level_marker_does_not_make_it_look_nested() {
         let Some(device) = optics_gfx::Device::new(true, &[], &[], 0).ok() else {
@@ -3024,22 +3148,101 @@ mod pixel_tests {
             return;
         };
 
-        // A top-level item, then a genuinely nested one: their content columns
-        // must stay distinct no matter which marker is revealed.
-        let texts = ["- top", "  - nested"];
-        let top_revealed = frame(&device, &engine, &texts, 0).expect("frame");
-        let nested_revealed = frame(&device, &engine, &texts, 12).expect("frame");
+        let render = |src: &str| {
+            let pixels = frame(&device, &engine, &["- sibling", src], src.len()).unwrap();
+            line_extents(&ink(&pixels))
+        };
+        let plain = render("- nested");
+        let nested = render("  - nested");
+        assert_eq!(plain.len(), 2);
+        assert_eq!(nested.len(), 2);
+        assert_eq!(plain[0], nested[0], "the inactive sibling must stay put");
+        let indent = engine
+            .measure("  ", &style(17., Theme::light().muted))
+            .width;
+        for (x0, x1) in [(plain[1].0, nested[1].0), (plain[1].1, nested[1].1)] {
+            assert!(
+                (x1 as f32 - x0 as f32 - indent).abs() <= 1.0,
+                "{plain:?} vs {nested:?}"
+            );
+        }
+    }
 
-        let a = line_extents(&ink(&top_revealed));
-        let b = line_extents(&ink(&nested_revealed));
-        assert_eq!(a.len(), 2, "{a:?}");
-        assert_eq!(b.len(), 2, "{b:?}");
+    #[test]
+    fn fit_image_box_preserves_aspect_ratio_and_clamps_bounds() {
+        // Wide image scales down to fit `max_w`.
+        let (w, h) = fit_image_box(Some((1600, 800)), 600.0);
+        assert!((w - 600.0).abs() < 0.01);
+        assert!((h - 300.0).abs() < 0.01);
 
-        // The two items occupy different content columns, in both reveal states.
-        assert_ne!(a[0].1, a[1].1, "a nested item must sit inboard: {a:?}");
-        assert_ne!(b[0].1, b[1].1, "a nested item must sit inboard: {b:?}");
-        // And each item's own content column is stable across the two states.
-        assert_eq!(a[0].1, b[0].1, "the top item moved: {a:?} vs {b:?}");
-        assert_eq!(a[1].1, b[1].1, "the nested item moved: {a:?} vs {b:?}");
+        // Tall image clamps to `IMAGE_MAX_H` while preserving aspect ratio.
+        let (w, h) = fit_image_box(Some((600, 1200)), 600.0);
+        assert!((h - IMAGE_MAX_H).abs() < 0.01);
+        assert!((w - IMAGE_MAX_H * 0.5).abs() < 0.01);
+
+        // Small icon is never upscaled.
+        assert_eq!(fit_image_box(Some((64, 48)), 600.0), (64.0, 48.0));
+
+        // Unknown dimensions fall back to the placeholder box.
+        assert_eq!(
+            fit_image_box(None, 600.0),
+            (IMAGE_PLACEHOLDER_W, IMAGE_PLACEHOLDER_H)
+        );
+    }
+
+    #[test]
+    fn inline_blob_image_reserves_box_and_updates_when_dims_arrive() {
+        let Some(device) = optics_gfx::Device::new(true, &[], &[], 0).ok() else {
+            return;
+        };
+        let Ok(engine) = TextEngine::new(&device) else {
+            return;
+        };
+        let hash = BlobHash::of_bytes(b"inline-test-img");
+        let doc = Doc::from_parts(
+            terse_editor::DocId(1),
+            vec![Block::new(
+                BlockId(1),
+                format!("![diagram]({})", hash.uri()),
+            )],
+            1,
+            BlockId(2),
+        );
+        let mut view = EditorView::new();
+        let mut enc = optics_gfx::Encoder::new().unwrap();
+        view.paint(
+            &mut enc,
+            &engine,
+            Theme::light(),
+            &doc,
+            None,
+            Selection::caret(Position::new(BlockId(1), 0)),
+            None,
+            800.0,
+            600.0,
+            17.0,
+        );
+        assert_eq!(view.visible_images().len(), 1);
+        assert_eq!(view.visible_images()[0].hash, hash);
+        assert_eq!(view.visible_images()[0].w, IMAGE_PLACEHOLDER_W);
+
+        // Feeding natural dimensions re-derives the block to its real aspect ratio.
+        view.set_image_dims(hash.clone(), (200, 100));
+        let mut enc2 = optics_gfx::Encoder::new().unwrap();
+        view.paint(
+            &mut enc2,
+            &engine,
+            Theme::light(),
+            &doc,
+            None,
+            Selection::caret(Position::new(BlockId(1), 0)),
+            None,
+            800.0,
+            600.0,
+            17.0,
+        );
+        assert_eq!(view.visible_images().len(), 1);
+        assert!((view.visible_images()[0].w - 200.0).abs() < 0.01);
+        assert!((view.visible_images()[0].h - 100.0).abs() < 0.01);
     }
 }

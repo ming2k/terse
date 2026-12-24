@@ -1,11 +1,14 @@
 ---
-id: ADR-0030
+id: ADR-0004
 title: "Persistence hardening: honest failure taxonomy, derived titles, segmented search"
 status: accepted
 date: 2026-12-06
+scope: [store, editor, app]
+superseded_by: null
+negative_knowledge: true
 ---
 
-# ADR-0030: Persistence hardening — honest failure taxonomy, derived titles, segmented search
+# ADR-0004: Persistence hardening — honest failure taxonomy, derived titles, segmented search
 
 - **Status:** accepted
 - **Resolves:** the persistence review's P0/P1 findings
@@ -39,8 +42,8 @@ decision, not a coding slip:
 5. **Search did not work in the users' languages.** `tokenize='unicode61'`
    treats a run of Han/Kana/Hangul as one token, so a note containing `持久化设计`
    matched only that exact run: `持久化` and `设计` found nothing.
-6. **Titles were stored derived state that had gone stale.** Since ADR-0022 made
-   the block tier source-authoritative, `blocks.text` contains the marker, so the
+6. **Titles were stored derived state that had gone stale.** Because the block
+   tier is source-authoritative, `blocks.text` contains the marker, so the
    derived title of `## Project plan` became `"## Project plan"`. And because the
    title was stored, it never updated when the first block changed.
 
@@ -139,8 +142,8 @@ losslessly.
 - **Keep `Doc::title` as a field and fix the derivation.** Rejected: the bug was
   the *storage*, not the algorithm. A stored projection of editable source drifts
   on every edit that does not go through the save path, and the fix would have to
-  be repeated at each such site. ADR-0022 already established the rule for block
-  structure; a title is the same kind of value.
+  be repeated at each such site. Block structure already follows this rule
+  (derived from source, never stored); a title is the same kind of value.
 - **Make `integrity_check` return `Result<bool>` and treat `Err` as healthy.**
   Rejected: it erases the distinction one level too early. "I could not verify"
   and "verified fine" lead to different actions (rebuild the index vs. nothing),
@@ -187,3 +190,9 @@ losslessly.
   obscure the error type.
 - Whole-document rewrite remains the write path. This ADR does not settle the
   incremental question; it records the measurements that should decide it.
+
+---
+
+## Links
+
+- ADR index: [ADR Index](index.md)

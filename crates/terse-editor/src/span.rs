@@ -1,4 +1,4 @@
-//! Inline span scanning with atomic integrity (ADR-0021).
+//! Inline span scanning with atomic integrity.
 //!
 //! The block text is the single authority for inline syntax: delimiters are
 //! real, user-visible characters. A *span* is a balanced, boundary-valid
@@ -18,13 +18,16 @@ pub enum SpanKind {
     Strike,
     Code,
     Link,
+    /// Inline image `![alt](url)`: the destination may be a managed `blob://`
+    /// URI or an external URL.
+    Image,
     /// Inline math `$E = mc^2$`: the covered text is LaTeX source.
     Math,
 }
 
 impl SpanKind {
-    /// The opener delimiter for this kind. Links have a special opener `[`;
-    /// the closer is `](url)` (see [`Span::close_syntax`]).
+    /// The opener delimiter for this kind. Links have a special opener `[`,
+    /// images `![`; the closer is `](url)` (see [`Span::close`]).
     pub fn opener(self) -> &'static str {
         match self {
             SpanKind::Bold => "**",
@@ -32,6 +35,7 @@ impl SpanKind {
             SpanKind::Strike => "~~",
             SpanKind::Code => "`",
             SpanKind::Link => "[",
+            SpanKind::Image => "![",
             SpanKind::Math => "$",
         }
     }
@@ -72,7 +76,7 @@ impl Span {
 
     /// The same span with every range shifted right by `delta`. Used when a
     /// scan ran over a slice (a block's content) but the caller needs source
-    /// coordinates (ADR-0022's block-then-inline ordering).
+    /// coordinates (block-then-inline ordering).
     pub fn shifted(mut self, delta: usize) -> Span {
         self.start += delta;
         self.end += delta;
@@ -190,6 +194,7 @@ pub fn delimiters(kind: SpanKind, url: Option<&str>) -> (String, String) {
         SpanKind::Code => ("`".into(), "`".into()),
         SpanKind::Strike => ("~~".into(), "~~".into()),
         SpanKind::Link => ("[".into(), format!("]({})", url.unwrap_or(""))),
+        SpanKind::Image => ("![".into(), format!("]({})", url.unwrap_or(""))),
         SpanKind::Math => ("$".into(), "$".into()),
     }
 }
@@ -216,6 +221,9 @@ fn match_at(text: &str, b: &[u8], i: usize) -> Option<Span> {
     }
     if b[i] == b'$' {
         return match_pair(text, i, "$", SpanKind::Math);
+    }
+    if b[i] == b'!' && i + 1 < b.len() && b[i + 1] == b'[' {
+        return match_image(text, b, i);
     }
     if b[i] == b'[' {
         return match_link(text, b, i);
@@ -246,6 +254,52 @@ fn match_pair(text: &str, open: usize, delim: &str, kind: SpanKind) -> Option<Sp
             }
         }
         j += 1;
+    }
+    None
+}
+
+/// `![alt](url)` starting at `open` (where `b[open] == b'!'` and `b[open + 1] == b'['`).
+///
+/// Unlike links, images allow an empty alt text (`![](blob://...)`), because
+/// pasted screenshots commonly omit a caption.
+fn match_image(text: &str, b: &[u8], open: usize) -> Option<Span> {
+    if b[open] != b'!' || open + 1 >= b.len() || b[open + 1] != b'[' || is_escaped(text, open) {
+        return None;
+    }
+    let inner_start = open + 2;
+    let mut i = inner_start;
+    while i + 1 < b.len() {
+        if b[i] == b']' && b[i + 1] == b'(' {
+            let alt = &text[inner_start..i];
+            if !alt.is_empty() && !valid_inner(alt) {
+                return None;
+            }
+            let mut k = i + 2;
+            while k < b.len() && b[k] != b')' {
+                if b[k] == b'\n' {
+                    return None;
+                }
+                k += 1;
+            }
+            if k >= b.len() {
+                return None;
+            }
+            let url = &text[i + 2..k];
+            if url.is_empty() || url.chars().any(char::is_whitespace) {
+                return None;
+            }
+            return Some(Span {
+                kind: SpanKind::Image,
+                start: open,
+                end: k + 1,
+                inner: inner_start..i,
+                url: Some(url.to_string()),
+            });
+        }
+        if b[i] == b'\n' || b[i] == b'[' {
+            return None;
+        }
+        i += 1;
     }
     None
 }
@@ -395,6 +449,27 @@ mod tests {
         assert_eq!(s[0].kind, SpanKind::Link);
         assert_eq!(s[0].url.as_deref(), Some("https://x.rs"));
         assert_eq!(&"see [docs](https://x.rs) end"[s[0].inner.clone()], "docs");
+    }
+
+    #[test]
+    fn images_parse_with_and_without_alt_text() {
+        let hash = "a".repeat(64);
+        let src = format!("before ![arch](blob://{hash}) and ![](blob://{hash}) after");
+        let s = scan(&src);
+        assert_eq!(s.len(), 2);
+        assert_eq!(s[0].kind, SpanKind::Image);
+        assert_eq!(&src[s[0].inner.clone()], "arch");
+        assert_eq!(s[0].url.as_deref(), Some(format!("blob://{hash}").as_str()));
+
+        assert_eq!(s[1].kind, SpanKind::Image);
+        assert_eq!(&src[s[1].inner.clone()], "");
+        assert_eq!(s[1].url.as_deref(), Some(format!("blob://{hash}").as_str()));
+
+        // Escaped `!` degrades to a link on `[alt](url)`, not an image.
+        let esc = format!(r"\![alt](blob://{hash})");
+        let es = scan(&esc);
+        assert_eq!(es.len(), 1);
+        assert_eq!(es[0].kind, SpanKind::Link);
     }
 
     #[test]

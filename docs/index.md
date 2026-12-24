@@ -13,11 +13,11 @@ Documentation for **Terse** is organized by audience and purpose.
 
 ## How-To Guides
 
-- [Configure Settings and Database](how-to/configure-settings-and-database.md) — `--db` workspaces, single-instance locking, themes, font size, and rolling `VACUUM INTO` backups.
+- [Configure Settings and Database](how-to/configure-settings-and-database.md) — workspace locations, settings, verified backup, restoration and recovery drafts.
 
 ## Reference
 
-- [Settings Reference](reference/settings.md) — persisted `meta`-table keys, defaults, and clamping bounds.
+- [Settings Reference](reference/settings.md) — persisted `settings` keys, defaults, and clamping bounds.
 - [Keyboard Shortcuts](reference/keyboard-shortcuts.md) — navigation, editing, and formatting bindings.
 
 ## Architecture Decision Records

@@ -7,14 +7,12 @@ Complete cheatsheet of the keys `terse-app` actually handles, as implemented by
 
 ## 1. Navigation
 
-There are no navigation keybindings. Switch views by clicking the activity-strip
-icons on the left edge of the window (Note / Today / Inbox / Library), or the
-contextual buttons inside a page (for example *Go to inbox* on the Today page).
+Use the sidebar to search and open notes. Right-click a note for export and trash actions.
 
 | Where | Action |
 | :--- | :--- |
-| Activity strip | Switch between **Note**, **Today**, **Inbox**, and **Library**. |
-| Activity strip `+` | Create a new note. |
+| Trash in the left toolbar | Restore a note or confirm permanent deletion. |
+| Notes header `+` (status bar when the list is hidden) | Create a new note. |
 
 ---
 
@@ -22,10 +20,13 @@ contextual buttons inside a page (for example *Go to inbox* on the Today page).
 
 | Shortcut | Action |
 | :--- | :--- |
-| **`Ctrl+S`** | Save immediately (otherwise autosave fires 800 ms after the last keystroke). |
-| **`Ctrl+L`** | Toggle light/dark theme; the choice persists in the workspace `meta` table (ADR-0013). |
+| **`Ctrl+F`** | Open workspace search and focus the search field. Escape returns to Notes. |
+| **`Ctrl+,`** | Open or close Settings. Escape also closes Settings. |
+| **`Ctrl+\`** | Toggle the notes sidebar. |
+| **`Ctrl+S`** | Save immediately. Autosave is scheduled after 800 ms idle or five seconds since the first unsaved edit, whichever comes first. |
+| **`Ctrl+L`** | Toggle light/dark theme; the choice persists in the workspace `settings` table. |
 | **`Ctrl+N`** | Create a new note. |
-| **`Ctrl+Shift+I`** | Toggle the in-process runtime DevTools (`Cmd+Option+I` on macOS). Debug builds only: the shell requests `DevtoolsMode::On` under `debug_assertions`, and the shortcut is owned by `liboptics_app`, which strips the key before `build` runs, so it never reaches the editor as formatting input (ADR-0029). |
+| **`Ctrl+Shift+I`** | Toggle the in-process runtime DevTools (`Cmd+Option+I` on macOS). Debug builds only: the shell requests `DevtoolsMode::On` under `debug_assertions`, and the shortcut is owned by `liboptics_app`, which strips the key before `build` runs, so it never reaches the editor as formatting input (ADR-0003). |
 
 ---
 
@@ -36,12 +37,11 @@ contextual buttons inside a page (for example *Go to inbox* on the Today page).
 | **`Ctrl+Z`** | Undo. |
 | **`Ctrl+Shift+Z`** | Redo. |
 | **`Ctrl+Y`** | Redo. |
+| **`Ctrl+A`** | Select the whole note. |
 | **`Ctrl+C`** | Copy the selection as plain text. |
 | **`Ctrl+X`** | Cut the selection (copy, then delete as an ordinary undoable edit). |
-| **`Ctrl+V`** | Paste; the payload is Markdown-parsed, but stays literal inside code blocks. |
-
-> Selection currently has no `Ctrl+A` binding; `Editor::select_all` exists in
-> `terse-editor` but is not wired to a key.
+| **`Ctrl+V`** | Paste; clipboard images and local image paths are archived into the workspace blob store (`![...](blob://<hash>)`), while text preserves empty lines and Markdown comments. Clipboard line endings are normalized to LF. |
+| **`Ctrl+Shift+M`** | Open the file picker to archive a local image into the workspace blob store and insert it at the caret. |
 
 ---
 
@@ -62,8 +62,8 @@ contextual buttons inside a page (for example *Go to inbox* on the Today page).
 | :--- | :--- | :--- |
 | **`Left` / `Right`** | Move the caret | One grapheme cluster (UAX #29); never splits a codepoint. |
 | **`Ctrl+Left` / `Ctrl+Right`** | Move by word | Uses the platform's word-modifier convention (`Alt` on macOS). |
-| **`Up` / `Down`** | Move the caret | By *visual* line through the retained layout, keeping a goal column. |
-| **`Home` / `End`** | Visual line edges | Jump to the start/end of the current wrapped visual line. |
+| **`Up` / `Down`** | Move the caret | Keep the same Markdown source column across wrapped rows. Each grapheme counts once, including markers. Short rows stop at the end and preserve the goal column. |
+| **`Home` / `End`** | Source row edges | Jump to the start/end of the current wrapped Markdown source row. |
 | **`Ctrl+Home` / `Ctrl+End`** | Document edges | Jump to the very start/end of the document. |
 | **`Shift` + any motion** | Extend the selection | Anchors at the previous caret position. |
 | **`Enter`** | Split block | Splits at the caret into two blocks. |
@@ -74,28 +74,3 @@ contextual buttons inside a page (for example *Go to inbox* on the Today page).
 | **`Ctrl+Delete`** | Delete word forward | |
 | **`Tab` / `Shift+Tab`** | Indent / outdent | Rewrites the block's leading indentation as text. |
 | **`Escape`** | Cancel IME preedit | While composing, every other key belongs to the IME candidate window. |
-
----
-
-## 6. Inbox (Quick Capture)
-
-| Shortcut | Action |
-| :--- | :--- |
-| **`Ctrl+Enter`** (or `Cmd+Enter`) | Commit the capture composer. |
-| `Enter` | Newline inside the multi-line composer (not a commit). |
-
-The commit is deferred until after that frame's chrome build, so the composer
-cannot re-insert the Return as a newline into the freshly cleared buffer.
-
----
-
-## 7. Library
-
-| Shortcut | Action |
-| :--- | :--- |
-| **`Delete`** (bare, no modifiers) | Move the selected note to Trash. |
-| `Enter` in the search field | Run the search (same as the *Go* button). |
-
-Delete is ignored while the search field has focus, so editing a query never
-trashes a note. Trashed notes are restored or permanently deleted from the
-**Trash** section with the *Restore* / *Delete forever…* buttons, not a key.

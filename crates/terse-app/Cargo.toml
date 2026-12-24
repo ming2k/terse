@@ -1,6 +1,6 @@
 [package]
 name = "terse-app"
-description = "Terse desktop client: optics-app shell, navigation, editor canvas, capture, inbox, library, today"
+description = "Terse desktop client: Optics notes sidebar and Markdown editor"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -22,7 +22,12 @@ optics-gfx = { workspace = true }
 log = { workspace = true }
 env_logger = { workspace = true }
 directories = { workspace = true }
-fs2 = { workspace = true }
+image = { workspace = true }
 
 [build-dependencies]
 optics-build = { workspace = true }
+
+[dev-dependencies]
+terse-store = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
+rusqlite.workspace = true

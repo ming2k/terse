@@ -1,5 +1,5 @@
 ---
-id: ADR-0028
+id: ADR-0002
 title: "Layout is keyed on each block's own inputs — a keystroke re-wraps one block, not the document"
 status: accepted
 date: 2026-11-28
@@ -8,14 +8,12 @@ superseded_by: null
 negative_knowledge: true
 ---
 
-# ADR-0028: Layout is keyed on each block's own inputs — a keystroke re-wraps one block, not the document
+# ADR-0002: Layout is keyed on each block's own inputs — a keystroke re-wraps one block, not the document
 
 - Status: Accepted
 - Date: 2026-11-28
 - Deciders: Terse Architecture Working Group
 - Consulted: App shell, Render, Editor
-- Extends: [ADR-0026](0026-repaint-is-derived-not-declared.md) (same rule one level down: derive, never declare)
-- Related: [ADR-0024](0024-marker-slots-and-reveal-invariant-geometry.md) (slot/column geometry the key folds in)
 
 ---
 
@@ -60,8 +58,8 @@ atom boundary was crossed — every arrow key re-wrapped the document too.
 - **A keystroke must cost one block, not N.** Interactive typing has a ~8 ms
   budget at 120 Hz; the lag must not scale with note length for the common
   case.
-- **No invalidation bookkeeping.** ADR-0026 established the rule for repaint:
-  an answer that every mutation site must remember to update will eventually be
+- **No invalidation bookkeeping.** Repaint already follows the rule that an
+  answer every mutation site must remember to update will eventually be
   forgotten. Layout reuse must follow the same rule.
 - **Reuse must be exact, not approximate.** A reused block must be the very
   geometry the painter and hit-tester consumed last frame; a "close enough"
@@ -224,3 +222,10 @@ change has to re-wrap.
 - Manual: a 1200-block note typed into at 120 Hz presents continuous keystrokes
   with the probe harness reporting `build ≈ 0.3 ms`, `record ≈ 1–2 ms` per
   typed frame (release), versus `record ≈ 60–70 ms` before the change.
+
+---
+
+## Links
+
+- System invariants: [docs/dev/invariants.md](../dev/invariants.md)
+- ADR index: [ADR Index](index.md)

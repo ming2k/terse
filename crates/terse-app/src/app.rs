@@ -1,6 +1,5 @@
 //! The application: owns store + editor state, drives the `optics-app`
-//! lifecycle (start / build / record / stop) closures, and routes input to
-//! whichever view is active.
+//! lifecycle and routes input between the sidebar and the editor.
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -15,39 +14,25 @@ use optics_app::DevtoolsMode;
 use optics_ui::{Color, MouseButton, Rect, Shadow, TextBuf, Theme, key, mods};
 use optics_window::PickError;
 
-use terse_editor::editor::{Dir, Selection};
+use terse_editor::editor::{Dir, Selection, SourceColumn};
 use terse_editor::history::History;
-use terse_editor::markdown;
 use terse_editor::span::SpanKind;
 use terse_editor::tx::{Command, Transaction};
 use terse_editor::{BlockKind, Doc, DocId, Editor};
 use terse_render::{Rgba, TextEngine};
-use terse_store::{
-    CaptureIntent, CaptureStatus, DocumentSummary, SearchHit, Settings, Store, ThemeMode,
-};
+use terse_store::{DocumentSummary, SearchHit, Settings, Store, ThemeMode};
 
 use crate::chrome;
-use crate::editor_view::{EditorMetrics, EditorView};
+use crate::editor_view::EditorView;
 use crate::icons::ChromeIcons;
+use crate::image_cache::ImageCache;
+use crate::media;
 
-/// The four top-level destinations (plan §7.1). Note/Editor is the primary destination.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Nav {
-    Editor,
-    Today,
-    Inbox,
-    Library,
-}
-
-impl Nav {
-    pub fn label(self) -> &'static str {
-        match self {
-            Nav::Editor => "Note",
-            Nav::Today => "Today",
-            Nav::Inbox => "Inbox",
-            Nav::Library => "Library",
-        }
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sidebar {
+    Notes,
+    Search,
+    Trash,
 }
 
 /// Save state shown in the status bar.
@@ -57,9 +42,9 @@ impl Nav {
 ///
 /// - `Saved` → `Modified` on any edit ([`App::mark_dirty`]).
 /// - `Modified` → `Saving` once the buffer has been idle for
-///   [`AUTOSAVE_DELAY`], on Ctrl+S, or on a flush (doc switch / exit).
+///   [`AUTOSAVE_DELAY`], after [`MAX_DIRTY_AGE`], on Ctrl+S, or on a flush.
 /// - `Error` → `Saving` when retried: [`SAVE_RETRY_DELAY`] after the last
-///   failed attempt, or immediately on Ctrl+S / flush.
+///   transient failure, or immediately on Ctrl+S / flush.
 /// - `Saving` → `Saved` on success, `Error` on failure. The store call is
 ///   synchronous, so `Saving` never persists across frames.
 ///
@@ -78,9 +63,13 @@ pub enum SaveState {
 #[derive(Debug)]
 enum Pending {
     None,
-    /// Export doc id → write it as markdown at the path.
+    /// Export doc id → write it as markdown (plus any referenced blobs) at the path.
     Export {
         id: DocId,
+        path: PathBuf,
+    },
+    /// Ingest a picked local image file into the blob store and insert it at the caret.
+    InsertImage {
         path: PathBuf,
     },
 }
@@ -88,68 +77,55 @@ enum Pending {
 /// The whole application state. Held in an `Rc<RefCell<>>` because `optics-app`
 /// takes the build and record closures separately.
 pub struct App {
+    pub settings_open: bool,
+    pub sidebar: Sidebar,
     pub store: Store,
-    pub nav: Nav,
+
     /// Whether the Editor's notes list panel is expanded (`Ctrl+\` toggles).
     pub sidebar_open: bool,
-    /// Active segment in Library (`0` = Documents, `1` = Trash).
-    pub library_tab: usize,
+
     /// Resolved dark flag for this session: the persisted theme mode
-    /// (ADR-0013) resolved against the system preference. Kept as a plain
+    /// resolved against the system preference. Kept as a plain
     /// bool because every paint site only ever asks "dark or light".
     pub dark: bool,
     /// Persisted user preferences (theme mode, font size). Mutated via
     /// [`App::set_settings`], which re-resolves [`App::dark`] and writes
-    /// through to the store's `meta` table.
+    /// through to the store's `settings` table.
     pub settings: Settings,
 
     // Document / editor
     pub editor: Editor,
     history: History,
+    note_counts: Option<(usize, usize)>,
     pub current_doc_id: Option<DocId>,
     pub docs: Vec<DocumentSummary>,
     pub save_state: SaveState,
+    dirty_since: Option<Instant>,
     last_edit_at: Option<Instant>,
     last_save_attempt: Option<Instant>,
-
-    // Inbox
-    pub captures: Vec<terse_store::CaptureRow>,
 
     // Search
     pub search_buf: TextBuf,
     pub search_hits: Vec<SearchHit>,
     pub search_focused: bool,
+    pub focus_search: bool,
+    /// Non-owning context handle provided by StartHost, released in StopHost.
+    pub ui: Option<optics_ui::Ui>,
 
-    // Library selection + trash
-    /// Selected note in the Library documents list, tracked by doc id (the
-    /// list reorders on every save — an index could go stale and point at
-    /// the wrong note). This row is the Delete-key target.
-    pub selected_doc: Option<DocId>,
-    /// Trashed documents shown in the Library's Trash section.
     pub trashed: Vec<DocumentSummary>,
     /// A destructive "delete forever" awaiting confirmation in the modal.
-    /// Kept as app state, not popup state, so the modal body is built
-    /// unconditionally every frame (`optics-ui` retains open/close by id).
     pub confirm_delete: Option<DocId>,
-    /// Whether the confirm modal has already been opened for the current
-    /// [`App::confirm_delete`]. `optics-ui` dismisses transients (Escape,
-    /// outside click) in its *post-build* pass, so an unconditional
-    /// `place_open` would instantly reopen a dialog the user just dismissed.
-    pub(crate) confirm_modal_shown: bool,
-
-    // Capture composer
-    pub capture_buf: TextBuf,
-    pub capture_intent: CaptureIntent,
-    /// Ctrl/Cmd+Enter in the Inbox requests a capture commit; honoured
-    /// after the frame's chrome build (see the build closure in `run`).
-    capture_commit_requested: bool,
-    /// A bare Delete press in the Library requested "trash the selected
-    /// note". Honoured after the chrome build so the search field's focus
-    /// state is fresh (a focused textfield owns its Delete presses).
-    library_delete_requested: bool,
 
     // Renderer (created in StartHost, released in StopHost)
     engine: Option<TextEngine>,
+    /// Borrowed GPU device handle valid from `on_start` until `on_stop`
+    /// (`[INV-APP-02]`), used to upload asynchronously decoded inline images.
+    gfx_device: Option<optics_gfx::Device>,
+    /// Asynchronous off-thread image decoder and bounded GPU texture cache.
+    pub image_cache: ImageCache,
+    /// `(doc_id, revision)` of the last document blob-reference scan so
+    /// [`App::pump_images`] avoids rescanning unchanged documents every frame.
+    last_blob_scan: Option<(Option<DocId>, u64)>,
     /// Chrome glyphs registered on the window's `optics-ui` context in
     /// `StartHost` (Optics ADR-0174: icons are per-context, not process-global).
     pub icons: ChromeIcons,
@@ -158,7 +134,7 @@ pub struct App {
     pub cached_editor_dl: Option<optics_gfx::DisplayList>,
     /// Monotonic revision passed to `Frame::viewport` for localized damage tracking.
     pub editor_dl_revision: u64,
-    /// Fingerprint of the inputs used to record `cached_editor_dl` (ADR-0026).
+    /// Fingerprint of the inputs used to record `cached_editor_dl`.
     editor_dl_signature: Option<u64>,
     /// Last solved viewport rect in logical UI coordinates (from `Response::rect`).
     pub editor_rect: Rect,
@@ -181,7 +157,7 @@ pub struct App {
     click_count: u8,
     /// Goal column for vertical caret motion (kept across consecutive
     /// up/down presses, cleared by any other interaction).
-    goal_x: Option<f32>,
+    goal_column: Option<SourceColumn>,
     /// Set when Ctrl+V asked the host for clipboard text; the build closure
     /// drains the paste queue only while a request we made is outstanding
     /// (with a timeout), so a payload meant for a UI text widget is never
@@ -191,6 +167,8 @@ pub struct App {
 }
 
 const AUTOSAVE_DELAY: Duration = Duration::from_millis(800);
+/// Bound the interval between attempts even when the user never pauses.
+const MAX_DIRTY_AGE: Duration = Duration::from_secs(5);
 /// Backoff before autosave retries a failed save.
 const SAVE_RETRY_DELAY: Duration = Duration::from_secs(5);
 /// How long a status-bar notice stays visible.
@@ -199,118 +177,6 @@ const NOTICE_TTL: Duration = Duration::from_secs(6);
 const WHEEL_LINE_PX: f32 = 48.0;
 
 impl App {
-    /// Resolve the workspace path under the user's data dir and open the store.    ///
-    /// Open the workspace at `db` (already resolved by the CLI layer) with
-    /// integrity self-heal. A corrupt database (failed open/migrate, or a
-    /// failed integrity check) is moved aside and recreated once — a
-    /// GUI-launched user otherwise sees only a silent exit with no recovery
-    /// path. If the retry also fails the error propagates and the app exits
-    /// as before.
-    fn open_store(db: &Path) -> Result<crate::workspace::Opened, Box<dyn std::error::Error>> {
-        let opened = crate::workspace::open(db, |_| false)?;
-        log::info!("workspace at {}", db.display());
-        Ok(opened)
-    }
-
-    /// Keep a small rotation of consistent database snapshots under
-    /// `backups/` (plan §12.1, §12.3). At most one snapshot per ~day; prune
-    /// to the newest few. Best-effort: a failed backup only logs, it never
-    /// blocks startup.
-    #[cfg(test)]
-    fn rolling_backup(store: &Store, data_dir: &Path) {
-        const KEEP: usize = 5;
-        /// Minimum age of the newest snapshot before another one is taken.
-        const MIN_INTERVAL_SECS: u64 = 20 * 3600;
-        let dir = data_dir.join("backups");
-        let mut snaps: Vec<PathBuf> = std::fs::read_dir(&dir)
-            .map(|rd| {
-                rd.flatten()
-                    .map(|e| e.path())
-                    .filter(|p| {
-                        p.file_name()
-                            .and_then(|n| n.to_str())
-                            .is_some_and(|n| n.starts_with("workspace-") && n.ends_with(".sqlite"))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        snaps.sort();
-        if let Some(newest) = snaps.last() {
-            // Gate on the timestamp embedded in the filename (not mtime,
-            // which file copies can falsify).
-            let fresh = newest
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .and_then(|s| s.strip_prefix("workspace-"))
-                .and_then(|s| s.parse::<u64>().ok())
-                .is_some_and(|ts| {
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    now.saturating_sub(ts) < MIN_INTERVAL_SECS
-                });
-            if fresh {
-                return;
-            }
-        }
-        if let Err(e) = std::fs::create_dir_all(&dir) {
-            log::warn!("backup: cannot create {}: {e}", dir.display());
-            return;
-        }
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let dest = dir.join(format!("workspace-{ts}.sqlite"));
-        if let Err(e) = store.backup_to(&dest) {
-            log::warn!("backup to {} failed: {e}", dest.display());
-            return;
-        }
-        log::info!("workspace backup at {}", dest.display());
-        snaps.push(dest);
-        while snaps.len() > KEEP {
-            let oldest = snaps.remove(0);
-            if let Err(e) = std::fs::remove_file(&oldest) {
-                log::warn!("backup: cannot prune {}: {e}", oldest.display());
-            }
-        }
-    }
-
-    /// Move a suspect database (and its `-wal`/`-shm` siblings) aside to
-    /// `<name>.corrupt-<unix-ts>` and open a fresh, empty database in its
-    /// place. The old files are kept on disk for manual recovery.
-    #[cfg(test)]
-    fn quarantine_and_reopen(db: &Path) -> Result<Store, Box<dyn std::error::Error>> {
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        for suffix in ["", "-wal", "-shm"] {
-            let mut raw = db.as_os_str().to_os_string();
-            raw.push(suffix);
-            let path = PathBuf::from(raw);
-            if !path.exists() {
-                continue;
-            }
-            let mut aside = path.as_os_str().to_os_string();
-            aside.push(format!(".corrupt-{ts}"));
-            let aside = PathBuf::from(aside);
-            std::fs::rename(&path, &aside)?;
-            log::error!(
-                "moved corrupt database {} to {}",
-                path.display(),
-                aside.display()
-            );
-            eprintln!(
-                "terse: the database at {} appears corrupt; moved it to {} and started fresh",
-                path.display(),
-                aside.display()
-            );
-        }
-        Ok(Store::open(db)?)
-    }
-
     #[cfg(test)]
     pub(crate) fn new_for_test(store: Store) -> Self {
         Self::new(store).expect("in-memory store app init")
@@ -318,63 +184,67 @@ impl App {
 
     fn new(store: Store) -> Result<Self, Box<dyn std::error::Error>> {
         let docs = store.list_documents()?;
-        let captures = store.list_captures()?;
-        // Persisted preferences (ADR-0013): the theme mode comes from the
+
+        // Persisted preferences: the theme mode comes from the
         // workspace, resolved against the system preference; unknown or
         // missing values already fell back to defaults in the loader.
-        let settings = store.load_settings().unwrap_or_default();
+        let settings = store.load_settings()?;
         let dark = settings
             .theme_mode
             .resolve(Some(optics_window::system_prefers_dark()));
         // Note creation and note browsing are first-class citizens:
         // Default startup screen is the note editor. If a note exists, load the latest;
         // if none exist, initialize a fresh note ready for immediate writing.
-        let (editor, current_doc_id) = if let Some(first) = docs.first() {
-            let doc = store
-                .load_document(DocId(first.id.0))?
-                .unwrap_or_else(|| Doc::empty(DocId(first.id.0)));
-            (Editor::new(doc), Some(DocId(first.id.0)))
-        } else {
-            let id = store.create_document("Untitled")?;
-            let doc = store.load_document(id)?.unwrap_or_else(|| Doc::empty(id));
-            (Editor::new(doc), Some(id))
+        let id = match docs.first() {
+            Some(first) => first.id,
+            None => store.create_document()?,
         };
+        let doc = store
+            .load_active_document(id)?
+            .ok_or(terse_store::StoreError::NotFound)?;
+        let editor = Editor::new(doc);
+        let current_doc_id = Some(id);
+        let notice = recovery_notice(&recovery_dirs(&store));
         let docs = store.list_documents()?;
+        let trashed = store.list_trashed()?;
         Ok(Self {
             store,
-            nav: Nav::Editor,
-            sidebar_open: true,
-            library_tab: 0,
+
+            sidebar_open: settings.open_sidebar,
+            settings_open: false,
+            sidebar: Sidebar::Notes,
             dark,
             settings,
             editor,
             history: History::new(),
+            note_counts: None,
             current_doc_id,
             docs,
             save_state: SaveState::Saved,
+            dirty_since: None,
             last_edit_at: None,
             last_save_attempt: None,
-            captures,
+
             search_buf: TextBuf::new(128, ""),
             search_hits: Vec::new(),
             search_focused: false,
-            selected_doc: None,
-            trashed: Vec::new(),
+            focus_search: false,
+            ui: None,
+            trashed,
             confirm_delete: None,
-            confirm_modal_shown: false,
-            capture_buf: TextBuf::new(4096, ""),
-            capture_intent: CaptureIntent::JustSave,
-            capture_commit_requested: false,
-            library_delete_requested: false,
+
             engine: None,
-            icons: ChromeIcons::NONE,
+            gfx_device: None,
+            image_cache: ImageCache::new(),
+            last_blob_scan: None,
+            icons: ChromeIcons::default(),
             editor_view: EditorView::new(),
             cached_editor_dl: None,
             editor_dl_revision: 0,
             editor_dl_signature: None,
             editor_rect: Rect::ZERO,
             pending: Pending::None,
-            notice: None,
+            notice,
             notice_at: None,
             // Matches the configured window size in `run`; corrected from
             // real input on the first frame.
@@ -383,19 +253,26 @@ impl App {
             drag_anchor: None,
             last_click: None,
             click_count: 0,
-            goal_x: None,
+            goal_column: None,
             paste_requested_at: None,
         })
     }
 
     /// Entry point: open the store, seed state, and run the optics-app loop.
     pub fn run(db_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
-        let opened = Self::open_store(db_path)?;
-        let store = opened.store;
+        let opened = crate::workspace::open(db_path)?;
+        let mut state = App::new(opened.store)?;
         if !opened.notice.is_empty() {
             log::warn!("{}", opened.notice);
+            state.notice = Some(match state.notice {
+                Some(prior) => format!("{prior} {}", opened.notice),
+                None => opened.notice,
+            });
         }
-        let app: Rc<RefCell<App>> = Rc::new(RefCell::new(App::new(store)?));
+        let app = Rc::new(RefCell::new(state));
+        // Keep the worker alive until the final editor flush. Closing the
+        // window must not delay that flush behind a long-running snapshot.
+        let backups = opened.backups.map(Rc::new);
         let dark = app.borrow().dark;
 
         let mut config = Config::new("Terse")?
@@ -411,10 +288,18 @@ impl App {
 
         let build = {
             let app = Rc::clone(&app);
+            let backups = backups.clone();
             move |frame: &mut Frame, input: &Input| {
                 let mut app = app.borrow_mut();
+                if let Some(message) = backups
+                    .as_deref()
+                    .and_then(crate::workspace::BackupWorker::take_notice)
+                {
+                    app.set_notice(message);
+                }
                 app.consume_input(frame, input);
                 app.apply_pending();
+                app.pump_images();
                 app.maybe_autosave();
                 app.expire_notice();
 
@@ -422,15 +307,20 @@ impl App {
                 // (it renders no optics-ui text widgets, so it drains the paste
                 // queue itself, publishes its surrounding-text context so
                 // Wayland text-input-v3 activates, and reports its caret rect).
-                if app.nav == Nav::Editor {
+                if !app.settings_open && !app.search_focused && app.confirm_delete.is_none() {
                     if let Some(t) = app.paste_requested_at {
                         if t.elapsed() > Duration::from_secs(2) {
                             app.paste_requested_at = None;
                         } else if let Some(text) = frame.take_paste() {
                             app.paste_requested_at = None;
-                            app.apply_command(Command::Paste { text });
+                            app.handle_pasted_text(text);
                         }
                     }
+                }
+
+                // Build unified scene graph (chrome + embedded editor viewport).
+                chrome::build(frame, &mut app);
+                if !app.settings_open && !app.search_focused && app.confirm_delete.is_none() {
                     let caret = app.editor.caret();
                     let surrounding = app
                         .editor
@@ -451,23 +341,6 @@ impl App {
                     }
                 }
 
-                // Build unified scene graph (chrome + embedded editor viewport).
-                chrome::build(frame, &mut app);
-
-                // A capture commit requested via Ctrl/Cmd+Enter runs after
-                // the chrome build, so the textarea can't re-insert the
-                // Return as a newline into the freshly cleared buffer.
-                if std::mem::take(&mut app.capture_commit_requested) {
-                    app.commit_capture();
-                }
-
-                // A Library Delete runs after the chrome build: by then the
-                // search field has been rebuilt, so its focus state (and
-                // only its) decides whether the key belonged to it.
-                if std::mem::take(&mut app.library_delete_requested) && !app.search_focused {
-                    app.trash_selected_note();
-                }
-
                 // Demand-driven one-shot wakeup (Optics ADR-0178): keep idle
                 // CPU at 0% while still hitting exact caret blink, autosave,
                 // and notice expiry deadlines.
@@ -485,6 +358,7 @@ impl App {
                 match TextEngine::new(&device) {
                     Ok(e) => {
                         app.engine = Some(e);
+                        app.gfx_device = Some(device);
                     }
                     Err(e) => {
                         log::error!("text engine init failed: {e}");
@@ -495,6 +369,7 @@ impl App {
                 // the generational ids stay valid until the context is torn
                 // down (Optics ADR-0174).
                 app.icons = ChromeIcons::register(&mut host.ui());
+                app.ui = Some(host.ui());
                 true
             }
         };
@@ -505,8 +380,11 @@ impl App {
                 let mut app = app.borrow_mut();
                 app.cached_editor_dl = None;
                 app.editor_dl_signature = None;
+                app.image_cache.clear_gpu();
+                app.gfx_device = None;
                 app.engine = None;
-                app.icons = ChromeIcons::NONE;
+                app.icons = ChromeIcons::default();
+                app.ui = None;
             }
         };
 
@@ -514,13 +392,9 @@ impl App {
             .on_start(start)
             .on_stop(stop)
             .run(build);
-        // Flush any dirty buffer on exit (crash-recovery hygiene). An
-        // earlier failed save (Error state) is retried here too; if it
-        // still fails, say so — the UI is already gone at this point.
-        if let Err(e) = app.borrow_mut().flush_if_dirty() {
-            log::error!("could not save on exit: {e}");
-            eprintln!("terse: unsaved changes could not be written: {e}");
-        }
+        // Optics close events cannot be vetoed. A failed final save must
+        // preserve a separate copy and still fail the process exit status.
+        app.borrow_mut().finish_saving()?;
         result?;
         Ok(())
     }
@@ -541,11 +415,28 @@ impl App {
 
         // When a popup menu or modal dialog is open, all input belongs to the
         // overlay — never leak clicks or keystrokes into the underlying editor.
+        if self.confirm_delete.is_some() {
+            if input.pressed_keys().any(|ev| ev.key == key::ESCAPE) {
+                self.confirm_delete = None;
+            }
+            return;
+        }
         let overlay_open = frame.has_open_overlay();
+        if self.settings_open {
+            if !overlay_open
+                && input.pressed_keys().any(|e| {
+                    e.key == key::ESCAPE
+                        || (e.key == b',' as i32 && input.mods() & (mods::CTRL | mods::SUPER) != 0)
+                })
+            {
+                self.settings_open = false;
+            }
+            return;
+        }
 
         // Wheel scroll over the editor viewport scrolls the document; over the
         // notes panel the wheel belongs to `optics-ui`'s scroll widget.
-        if self.nav == Nav::Editor && !overlay_open {
+        if !overlay_open {
             if self.point_in_editor(self.cursor.0, self.cursor.1) {
                 let (_, scroll_px_y) = input.scroll_pixels();
                 let (_, scroll_y) = input.scroll();
@@ -556,75 +447,115 @@ impl App {
                     self.editor_view.scroll_by(scroll_y * WHEEL_LINE_PX);
                 }
             }
-            self.consume_mouse(input);
-        }
-
-        // Text input (committed UTF-8) → editor when in Editor nav and no overlay is active.
-        if self.nav == Nav::Editor && !overlay_open {
-            let text = strip_control_chars(input.text());
-            if !text.is_empty() {
-                self.apply_command(Command::InsertText { text });
-            }
-            // IME preedit is painted by the editor view; nothing to commit here.
-            let new_preedit = input.preedit().map(|(s, c)| (s.to_string(), c));
-            let composing = new_preedit.is_some();
-            if self.editor_view.preedit() != new_preedit.as_ref() {
-                self.editor_view.set_preedit(new_preedit);
-            }
-
-            // Keys. `optics-ui` does not filter key events while an IME
-            // composition is active, so swallow them here: Return,
-            // Backspace and the arrows belong to the IME's candidate
-            // window. Only Escape passes through (it cancels the
-            // preedit). Committed text still arrives via `input.text()`.
-            let m = input.mods();
-            let ctrl = m & (mods::CTRL | mods::SUPER) != 0;
-            let shift = m & mods::SHIFT != 0;
-            let alt = m & mods::ALT != 0;
-            for ev in input.pressed_keys() {
-                if composing && ev.key != key::ESCAPE {
-                    continue;
-                }
-                self.handle_key(frame, ev.key, ctrl, shift, alt);
+            if self.editor_view.preedit().is_none() && input.preedit().is_none() {
+                self.consume_mouse(input);
             }
         }
 
-        // Ctrl/Cmd+Enter commits the capture composer. The commit is deferred
-        // to after this frame's chrome build: the textarea would otherwise
-        // insert this Return as a newline into the freshly cleared buffer.
-        if self.nav == Nav::Inbox {
-            let ctrl = input.mods() & (mods::CTRL | mods::SUPER) != 0;
-            for ev in input.pressed_keys() {
-                if ctrl && ev.key == key::RETURN {
-                    self.capture_commit_requested = true;
+        // The native search field owns text, IME and editing shortcuts while focused.
+        if overlay_open {
+            return;
+        }
+        let m = input.mods();
+        let ctrl = m & (mods::CTRL | mods::SUPER) != 0;
+        if self.search_focused {
+            if input.preedit().is_none() && input.pressed_keys().any(|ev| ev.key == key::ESCAPE) {
+                self.sidebar = Sidebar::Notes;
+                if let Some(ui) = &mut self.ui {
+                    ui.clear_focus();
                 }
+                return;
+            }
+            if ctrl && input.preedit().is_none() {
+                for ev in input.pressed_keys() {
+                    self.global_shortcut(ev.key);
+                }
+            }
+            return;
+        }
+        let was_composing = self.editor_view.preedit().is_some();
+        let text = strip_control_chars(input.text());
+        if !text.is_empty() {
+            if was_composing {
+                self.history.break_coalesce();
+            }
+            self.apply_command(Command::InsertText { text });
+            if was_composing {
+                self.history.break_coalesce();
             }
         }
+        // IME preedit is painted by the editor view; nothing to commit here.
+        let new_preedit = input.preedit().map(|(s, c)| (s.to_string(), c));
+        let composing = was_composing || new_preedit.is_some();
+        if self.editor_view.preedit() != new_preedit.as_ref() {
+            self.editor_view.set_preedit(new_preedit);
+        }
 
-        // Delete in the Library trashes the selected note (restore lives in
-        // the Trash section). Deferred like the capture commit: UI text
-        // widgets (the search field) also listen for Delete, so the key must
-        // not be double-applied before the frame's chrome build runs.
-        if self.nav == Nav::Library {
-            for ev in input.pressed_keys() {
-                if ev.key != key::DELETE {
-                    continue;
-                }
-                if input.mods() & (mods::CTRL | mods::SUPER | mods::SHIFT | mods::ALT) != 0 {
-                    continue;
-                }
-                self.library_delete_requested = true;
-                break;
+        // Keys. `optics-ui` does not filter key events while an IME
+        // composition is active, so swallow them here: Return,
+        // Backspace and the arrows belong to the IME's candidate
+        // window. Only Escape passes through (it cancels the
+        // preedit). Committed text still arrives via `input.text()`.
+
+        let shift = m & mods::SHIFT != 0;
+        let alt = m & mods::ALT != 0;
+        for ev in input.pressed_keys() {
+            if composing && ev.key != key::ESCAPE {
+                continue;
             }
+            self.handle_key(frame, ev.key, ctrl, shift, alt);
         }
     }
 
+    fn global_shortcut(&mut self, key_code: i32) -> bool {
+        if key_code == b',' as i32 {
+            self.settings_open = true;
+            return true;
+        }
+        if key_code == b'f' as i32 {
+            self.sidebar = Sidebar::Search;
+            self.focus_search = true;
+            self.sidebar_open = true;
+            return true;
+        }
+        if key_code == b's' as i32 {
+            self.save_now();
+            return true;
+        }
+        // Ctrl+L toggles light/dark.
+        if key_code == b'l' as i32 {
+            self.toggle_theme();
+            return true;
+        }
+        // Ctrl+\ toggles the notes sidebar for focus writing.
+        if key_code == b'\\' as i32 {
+            self.toggle_sidebar();
+            return true;
+        }
+        // Ctrl+= / Ctrl+- adjusts editor body font size.
+        if key_code == b'=' as i32 || key_code == b'+' as i32 {
+            self.adjust_font_size(1.0);
+            return true;
+        }
+        if key_code == b'-' as i32 {
+            self.adjust_font_size(-1.0);
+            return true;
+        }
+        if key_code == b'n' as i32 {
+            self.new_document();
+            return true;
+        }
+        false
+    }
     fn handle_key(&mut self, frame: &mut Frame, key_code: i32, ctrl: bool, shift: bool, alt: bool) {
         // Vertical motion keeps a goal column; anything else resets it.
         if key_code != key::UP && key_code != key::DOWN {
-            self.goal_x = None;
+            self.goal_column = None;
         }
 
+        if ctrl && self.global_shortcut(key_code) {
+            return;
+        }
         let word_mod = if cfg!(target_os = "macos") {
             alt || ctrl
         } else {
@@ -645,33 +576,6 @@ impl App {
             self.redo();
             return;
         }
-        if ctrl && key_code == b's' as i32 {
-            self.save_now();
-            return;
-        }
-        // Ctrl+L toggles light/dark (ADR-0013).
-        if ctrl && key_code == b'l' as i32 {
-            self.toggle_theme();
-            return;
-        }
-        // Ctrl+\ toggles the notes sidebar for focus writing.
-        if ctrl && key_code == b'\\' as i32 {
-            self.toggle_sidebar();
-            return;
-        }
-        // Ctrl+= / Ctrl+- adjusts editor body font size.
-        if ctrl && (key_code == b'=' as i32 || key_code == b'+' as i32) {
-            self.adjust_font_size(1.0);
-            return;
-        }
-        if ctrl && key_code == b'-' as i32 {
-            self.adjust_font_size(-1.0);
-            return;
-        }
-        if ctrl && key_code == b'n' as i32 {
-            self.new_document();
-            return;
-        }
         if ctrl && key_code == b'b' as i32 {
             self.apply_command(Command::ToggleMark {
                 kind: SpanKind::Bold,
@@ -684,6 +588,11 @@ impl App {
             });
             return;
         }
+        if ctrl && key_code == b'a' as i32 {
+            self.move_home_end(true, true, false);
+            self.move_home_end(false, true, true);
+            return;
+        }
         if ctrl && key_code == b'c' as i32 {
             self.copy_selection(frame, false);
             return;
@@ -693,6 +602,10 @@ impl App {
             return;
         }
         if ctrl && key_code == b'v' as i32 {
+            if let Some(bytes) = media::read_clipboard_image() {
+                self.paste_image_bytes(&bytes, "image");
+                return;
+            }
             frame.request_paste();
             self.paste_requested_at = Some(Instant::now());
             return;
@@ -713,6 +626,10 @@ impl App {
             return;
         }
         if ctrl && key_code == b'm' as i32 {
+            if shift {
+                self.insert_image_pick();
+                return;
+            }
             // toggle display math on the focused block (paragraph <-> math)
             let is_math = matches!(
                 self.editor
@@ -738,7 +655,9 @@ impl App {
                         text: "\n".to_string(),
                     });
                 } else {
-                    self.apply_command(Command::SplitBlock);
+                    self.apply_command(Command::SplitBlock {
+                        continue_markers: self.settings.continue_markers,
+                    });
                 }
             }
             key::BACKSPACE => {
@@ -777,29 +696,17 @@ impl App {
         self.editor_view.reset_blink();
     }
 
-    /// Up/down move by *visual* line through the retained layout, keeping a
-    /// goal column across consecutive presses. Falls back to block-wise
-    /// motion before the first paint (no text engine yet).
+    /// The goal survives a short row and consecutive Shift+Up/Down presses.
     fn move_vertical(&mut self, up: bool, extend: bool) {
-        let caret = self.editor.caret();
-        let moved = self.engine.as_ref().and_then(|engine| {
-            self.editor_view
-                .visual_vertical(engine, self.editor.doc(), caret, up, self.goal_x)
-        });
-        match moved {
-            Some((pos, goal)) => {
-                self.goal_x = Some(goal);
-                self.set_caret(pos, extend);
-            }
-            None if self.engine.is_none() => {
-                self.editor.move_block(up);
-                if !extend {
-                    self.editor.collapse();
-                }
-                self.editor_view.reset_blink();
-            }
-            // At the first/last visual line: stay put.
-            None => {}
+        if let Some((pos, goal, upstream)) = self.editor_view.visual_vertical(
+            self.editor.doc(),
+            self.editor.caret(),
+            up,
+            self.goal_column,
+        ) {
+            self.editor_view.set_upstream(upstream);
+            self.goal_column = Some(goal);
+            self.set_caret(pos, extend);
         }
     }
 
@@ -807,14 +714,16 @@ impl App {
     /// document's edges.
     fn move_home_end(&mut self, to_start: bool, doc_edge: bool, extend: bool) {
         if doc_edge {
+            self.editor_view.set_upstream(false);
             self.editor.move_document_edge(to_start);
             let focus = self.editor.caret();
             self.set_caret(focus, extend);
             return;
         }
         let caret = self.editor.caret();
-        match self.editor_view.visual_line_range(caret) {
+        match self.editor_view.visual_line_range(self.editor.doc(), caret) {
             Some((lo, hi)) => {
+                self.editor_view.set_upstream(!to_start);
                 let off = if to_start { lo } else { hi };
                 self.set_caret(
                     terse_editor::editor::Position::new(caret.block, off),
@@ -851,31 +760,18 @@ impl App {
             return None;
         }
         let doc = self.editor.doc();
-        let (from, to) = sel.ordered(doc);
-        if from.block == to.block {
-            return doc
-                .get(from.block)
-                .and_then(|b| b.text.get(from.offset..to.offset))
-                .map(|s| s.to_string());
-        }
-        let fi = doc.index_of(from.block)?;
-        let ti = doc.index_of(to.block)?;
+        let coverage = sel.coverage(doc);
         let mut out = String::new();
-        for (i, idx) in (fi..=ti).enumerate() {
-            let Some(b) = doc.get_index(idx) else {
+        let mut first = true;
+        for (i, block) in doc.blocks.iter().enumerate() {
+            let Some(range) = coverage(i, block) else {
                 continue;
             };
-            let piece = if idx == fi {
-                b.text.get(from.offset..).unwrap_or("")
-            } else if idx == ti {
-                b.text.get(..to.offset).unwrap_or("")
-            } else {
-                b.text.as_str()
-            };
-            if i > 0 {
+            if !first {
                 out.push('\n');
             }
-            out.push_str(piece);
+            out.push_str(block.text.get(range.anchor.offset..range.focus.offset)?);
+            first = false;
         }
         Some(out)
     }
@@ -893,7 +789,7 @@ impl App {
             if !self.point_in_editor(cx, cy) {
                 return;
             }
-            self.goal_x = None;
+            self.goal_column = None;
             let Some(pos) = self.hit_at(cx - origin.x, cy - origin.y) else {
                 return;
             };
@@ -959,13 +855,20 @@ impl App {
     }
 
     /// Hit-test a viewport-space point through the last painted layout.
-    fn hit_at(&self, x: f32, y: f32) -> Option<terse_editor::editor::Position> {
+    fn hit_at(&mut self, x: f32, y: f32) -> Option<terse_editor::editor::Position> {
         let engine = self.engine.as_ref()?;
-        self.editor_view.hit_test(engine, self.editor.doc(), x, y)
+        let (pos, upstream) = self.editor_view.hit_test(engine, self.editor.doc(), x, y)?;
+        self.editor_view.set_upstream(upstream);
+        Some(pos)
     }
 
     fn move_focus(&mut self, dir: Dir, extend: bool, word: bool) {
-        let before = self.editor.selection().focus;
+        self.editor_view.set_upstream(dir == Dir::Left);
+        if !extend && !self.editor.selection().is_caret() && !word {
+            let (start, end) = self.editor.selection().ordered(self.editor.doc());
+            self.set_caret(if dir == Dir::Left { start } else { end }, false);
+            return;
+        }
         if word {
             self.editor.move_word(dir);
         } else {
@@ -973,13 +876,6 @@ impl App {
         }
         if !extend {
             self.editor.collapse();
-        } else {
-            // keep anchor; only focus moved
-            self.editor.set_selection(Selection {
-                anchor: self.editor.selection().anchor,
-                focus: self.editor.caret(),
-            });
-            let _ = before;
         }
         self.editor_view.reset_blink();
     }
@@ -991,9 +887,10 @@ impl App {
     fn apply_command(&mut self, cmd: Command) {
         // SetSelection is caret-only movement; not pushed as doc-mutating tx.
         if let Command::SetSelection { sel } = &cmd {
+            self.editor_view.set_upstream(false);
             self.editor.set_selection(*sel);
             self.editor_view.reset_blink();
-            self.goal_x = None;
+            self.goal_column = None;
             return;
         }
         let rev_before = self.editor.doc().revision;
@@ -1012,7 +909,7 @@ impl App {
         self.history.push(tx);
         self.mark_dirty();
         self.editor_view.invalidate_layout();
-        self.goal_x = None;
+        self.goal_column = None;
     }
 
     fn undo(&mut self) {
@@ -1035,14 +932,53 @@ impl App {
         }
     }
 
+    /// Recount only after a document change, never on caret or wheel frames.
+    pub fn note_counts(&mut self) -> (usize, usize) {
+        let blocks = &self.editor.doc().blocks;
+        *self.note_counts.get_or_insert_with(|| {
+            let words = blocks
+                .iter()
+                .map(|b| b.text.split_whitespace().count())
+                .sum();
+            let chars = blocks.iter().map(|b| b.text.chars().count()).sum::<usize>()
+                + blocks.len().saturating_sub(1);
+            (words, chars)
+        })
+    }
+
     fn mark_dirty(&mut self) {
-        self.last_edit_at = Some(Instant::now());
-        self.save_state = SaveState::Modified;
+        self.note_counts = None;
+        let now = Instant::now();
+        self.dirty_since.get_or_insert(now);
+        self.last_edit_at = Some(now);
+        // More input during a failed save must not bypass the retry backoff.
+        if self.save_state != SaveState::Error {
+            self.save_state = SaveState::Modified;
+        }
     }
 
     // ------------------------------------------------------------------
     // Document lifecycle
     // ------------------------------------------------------------------
+
+    fn install_document(&mut self, doc: Doc) {
+        self.note_counts = None;
+        self.current_doc_id = Some(doc.id);
+        self.editor = Editor::new(doc);
+        self.history = History::new();
+        self.editor_view = EditorView::new();
+        self.editor_dl_signature = None;
+        self.last_blob_scan = None;
+        self.image_cache.clear_failures();
+        self.goal_column = None;
+        self.drag_anchor = None;
+        self.last_click = None;
+        self.paste_requested_at = None;
+        self.dirty_since = None;
+        self.last_edit_at = None;
+        self.last_save_attempt = None;
+        self.save_state = SaveState::Saved;
+    }
 
     pub fn new_document(&mut self) {
         // Flush the current doc first; if it can't be saved the buffer is
@@ -1051,16 +987,14 @@ impl App {
             self.set_notice(format!("Couldn't save current note — staying here. {e}"));
             return;
         }
-        match self.store.create_document("Untitled") {
-            Ok(id) => match self.store.load_document(id) {
+        match self.store.create_document() {
+            Ok(id) => match self.store.load_active_document(id) {
                 Ok(Some(doc)) => {
-                    self.editor = Editor::new(doc);
-                    self.history = History::new();
-                    self.current_doc_id = Some(id);
-                    self.nav = Nav::Editor;
+                    self.install_document(doc);
+                    self.sidebar = Sidebar::Notes;
+                    self.search_buf.set("");
+                    self.search_hits.clear();
                     self.refresh_docs();
-                    self.save_state = SaveState::Saved;
-                    self.editor_view.invalidate_layout();
                 }
                 Ok(None) => {
                     log::warn!("new note {} missing right after create", id.0);
@@ -1082,16 +1016,10 @@ impl App {
             self.set_notice(format!("Couldn't save current note — staying here. {e}"));
             return;
         }
-        match self.store.load_document(id) {
+        match self.store.load_active_document(id) {
             Ok(Some(doc)) => {
-                self.editor = Editor::new(doc);
-                self.history = History::new();
-                self.current_doc_id = Some(id);
-                self.nav = Nav::Editor;
-                self.editor_view.invalidate_layout();
-                self.save_state = SaveState::Saved;
-                // Keep the sidebar list in sync with whatever the store
-                // holds (captures promoted elsewhere, external edits).
+                self.install_document(doc);
+
                 self.refresh_docs();
             }
             Ok(None) => self.set_notice("Note not found."),
@@ -1109,22 +1037,8 @@ impl App {
             Ok(t) => self.trashed = t,
             Err(e) => log::warn!("could not list trashed documents: {e}"),
         }
-        // A selected note that vanished (trashed elsewhere, deleted) just
-        // deselects; ids stay valid across reordering.
-        if let Some(id) = self.selected_doc {
-            if !self.docs.iter().any(|d| DocId(d.id.0) == id) {
-                self.selected_doc = None;
-            }
-        }
+        self.run_search();
     }
-
-    pub fn refresh_captures(&mut self) {
-        match self.store.list_captures() {
-            Ok(caps) => self.captures = caps,
-            Err(e) => log::warn!("could not list captures: {e}"),
-        }
-    }
-
     // ------------------------------------------------------------------
     // Note lifecycle: trash / restore / delete forever / export
     // ------------------------------------------------------------------
@@ -1133,36 +1047,29 @@ impl App {
     /// a clean replacement (the next note, else a fresh one) so the editor
     /// never shows a document the store just hid.
     pub fn trash_note(&mut self, id: DocId) {
-        if self.current_doc_id == Some(id) {
-            // The buffer would otherwise re-activate the trashed doc on its
-            // next autosave (save_document re-adds the FTS row).
-            if let Err(e) = self.flush_if_dirty() {
-                self.set_notice(format!(
-                    "Couldn't save before trashing — nothing deleted. {e}"
-                ));
-                return;
-            }
-        }
-        match self.store.trash_document(id) {
-            Ok(()) => {
+        let outcome = if self.current_doc_id != Some(self.editor.doc().id) {
+            Err(terse_store::StoreError::Conflict(
+                "active note and edit buffer disagree",
+            ))
+        } else if self.current_doc_id == Some(id) {
+            self.store.trash_open_document(self.editor.doc()).map(Some)
+        } else {
+            self.store.trash_document(id).map(|()| None)
+        };
+        match outcome {
+            Ok(replacement) => {
                 log::info!("trashed document {}", id.0);
-                self.refresh_docs();
-                if self.current_doc_id == Some(id) {
-                    self.open_replacement_after_delete();
+                if let Some(doc) = replacement {
+                    self.install_document(doc);
                 }
-                self.set_notice("Note moved to trash (Library → Trash to restore).");
+                // Even if the subsequent refresh fails, the old row must
+                // never offer to reopen a trashed document for editing.
+                self.docs.retain(|d| d.id != id);
+                self.refresh_docs();
+                self.set_notice("Note moved to trash.");
             }
             Err(e) => self.set_notice(format!("Could not trash note: {e}")),
         }
-    }
-
-    /// Trash the Library's selected note (the Delete key's target). No-op
-    /// without a selection — Delete then just falls through.
-    pub fn trash_selected_note(&mut self) {
-        let Some(id) = self.selected_doc else {
-            return;
-        };
-        self.trash_note(id);
     }
 
     /// Restore a trashed note back to active, searchable state.
@@ -1173,37 +1080,6 @@ impl App {
                 self.set_notice("Note restored.");
             }
             Err(e) => self.set_notice(format!("Could not restore note: {e}")),
-        }
-    }
-
-    /// After a delete of the open note, load a neighbouring note, or seed a
-    /// fresh one when nothing is left (mirrors the startup rule: the editor
-    /// always holds a document).
-    fn open_replacement_after_delete(&mut self) {
-        let next = self.docs.first().map(|d| DocId(d.id.0));
-        match next {
-            Some(id) => self.open_document(id),
-            None => {
-                match self.store.create_document("Untitled") {
-                    Ok(id) => match self.store.load_document(id) {
-                        Ok(Some(doc)) => {
-                            self.editor = Editor::new(doc);
-                            self.history = History::new();
-                            self.current_doc_id = Some(id);
-                            self.save_state = SaveState::Saved;
-                            self.editor_view.invalidate_layout();
-                        }
-                        Ok(None) => log::warn!("fresh note {} missing right after create", id.0),
-                        Err(e) => log::warn!("could not load fresh note: {e}"),
-                    },
-                    Err(e) => {
-                        log::warn!("could not create a fresh note: {e}");
-                        // Keep the previous (now trashed) doc loaded rather
-                        // than leaving the editor empty-handed.
-                    }
-                }
-                self.refresh_docs();
-            }
         }
     }
 
@@ -1223,21 +1099,22 @@ impl App {
     /// Ask the host for a save path and export `id` as Markdown there.
     /// Returns false when the user cancelled the picker.
     pub fn export_note_pick(&mut self, id: DocId) -> bool {
-        let title = self
-            .docs
-            .iter()
-            .chain(self.trashed.iter())
-            .find(|d| d.id == id)
-            .map(|d| {
-                if d.title.is_empty() {
-                    "untitled".to_string()
-                } else {
-                    d.title.clone()
-                }
-            })
-            .unwrap_or_else(|| "untitled".to_string());
-        let default_name = format!("{}.md", export_file_stem(&title));
-        match optics_window::pick_save_path(Some("Export note as Markdown"), Some(&default_name)) {
+        let title = if self.current_doc_id == Some(id) {
+            self.editor.doc().title()
+        } else {
+            self.docs
+                .iter()
+                .chain(&self.trashed)
+                .find(|d| d.id == id)
+                .map(|d| d.title.clone())
+                .unwrap_or_default()
+        };
+        let title = if title.is_empty() { "untitled" } else { &title };
+        let default_name = format!("{}.md", export_file_stem(title));
+        match optics_window::FileDialog::new()
+            .title("Export note as Markdown")
+            .pick_save_path(Some(&default_name))
+        {
             Ok(uri) => {
                 // file:// URI → local path; the picker already ensured a
                 // user-chosen destination, so an unmappable URI is the only
@@ -1264,16 +1141,76 @@ impl App {
         }
     }
 
+    /// Open a native file picker to ingest a local image into the blob store
+    /// and insert `![name](blob://<hash>)` at the caret (`Ctrl+Shift+M`).
+    pub fn insert_image_pick(&mut self) -> bool {
+        match optics_window::FileDialog::new()
+            .title("Insert image")
+            .pick_path()
+        {
+            Ok(uri) => match optics_window::file_uri_to_path(&uri) {
+                Some(path) => {
+                    self.pending = Pending::InsertImage { path: path.into() };
+                    true
+                }
+                None => {
+                    self.set_notice("Could not turn that location into a file path.");
+                    false
+                }
+            },
+            Err(PickError::Cancelled) => false,
+            Err(e) => {
+                self.set_notice(format!("Image picker unavailable: {e}"));
+                false
+            }
+        }
+    }
+
+    /// Ingest raw image bytes (e.g. from the OS clipboard) into the blob store
+    /// and insert the resulting `![alt](blob://<hash>)` snippet as a normal
+    /// undoable edit.
+    fn paste_image_bytes(&mut self, bytes: &[u8], alt: &str) {
+        match media::ingest_image_bytes(&self.store, bytes, alt) {
+            Ok((meta, md)) => {
+                self.apply_command(Command::Paste { text: md });
+                self.set_notice(format!("Image archived ({} bytes).", meta.byte_len));
+            }
+            Err(e) => self.set_notice(format!("Could not paste image: {e}")),
+        }
+    }
+
+    /// Handle pasted text from `optics-ui`. If the text is a single-line local
+    /// image file path or `file://` URI, archive the image into the blob store
+    /// instead of inserting a fragile local path.
+    fn handle_pasted_text(&mut self, text: String) {
+        if let Some(res) = media::try_ingest_pasted_image_path(&self.store, &text) {
+            match res {
+                Ok((meta, md)) => {
+                    self.apply_command(Command::Paste { text: md });
+                    self.set_notice(format!("Image archived ({} bytes).", meta.byte_len));
+                }
+                Err(e) => self.set_notice(format!("Could not paste image: {e}")),
+            }
+            return;
+        }
+        self.apply_command(Command::Paste { text });
+    }
+
     // ------------------------------------------------------------------
     // Persistence / autosave
     // ------------------------------------------------------------------
 
-    fn maybe_autosave(&mut self) {
-        if autosave_due(
+    fn autosave_remaining(&self) -> Option<Duration> {
+        autosave_delay(
             self.save_state,
             self.last_edit_at.map(|t| t.elapsed()),
+            self.dirty_since.map(|t| t.elapsed()),
             self.last_save_attempt.map(|t| t.elapsed()),
-        ) {
+        )
+    }
+
+    fn maybe_autosave(&mut self) {
+        if self.autosave_remaining() == Some(Duration::ZERO) {
             self.save_now();
         }
     }
@@ -1286,16 +1223,22 @@ impl App {
     /// on failure `Error`, and the message is returned so callers deciding
     /// whether the buffer may be dropped can refuse (it never may).
     fn try_save(&mut self) -> Result<(), String> {
-        let Some(id) = self.current_doc_id else {
-            return Ok(());
-        };
-        let mut doc = self.editor.doc().clone();
-        doc.id = id;
         let was_error = self.save_state == SaveState::Error;
         self.save_state = SaveState::Saving;
-        self.last_save_attempt = Some(Instant::now());
-        match self.store.save_document(&doc) {
-            Ok(terse_store::SaveOutcome::Saved | terse_store::SaveOutcome::Unchanged) => {
+        self.last_save_attempt = None;
+        let result = if self.current_doc_id == Some(self.editor.doc().id) {
+            self.store.save_document(self.editor.doc())
+        } else {
+            Err(terse_store::StoreError::Conflict(
+                "active note and edit buffer disagree",
+            ))
+        };
+        match result {
+            Ok(receipt) => {
+                self.editor.doc_mut().mark_persisted(receipt.version());
+                self.history.mark_persisted(receipt.version());
+                self.dirty_since = None;
+                self.last_edit_at = None;
                 self.save_state = SaveState::Saved;
                 if was_error {
                     // Replace the stale "Save failed" notice left by the
@@ -1306,6 +1249,9 @@ impl App {
                 Ok(())
             }
             Err(e) => {
+                // A stale draft cannot become current just by waiting. Keep it
+                // available for export and explicit retries without a timer loop.
+                self.last_save_attempt = e.is_transient().then(Instant::now);
                 log::error!("save failed: {e}");
                 self.save_state = SaveState::Error;
                 self.set_notice(format!("Save failed — your edit is kept. {e}"));
@@ -1324,6 +1270,21 @@ impl App {
         } else {
             Ok(())
         }
+    }
+
+    fn finish_saving(&mut self) -> Result<(), String> {
+        let Err(save_error) = self.flush_if_dirty() else {
+            return Ok(());
+        };
+        let recovery =
+            write_recovery_copy(&self.store, self.editor.doc(), &recovery_dirs(&self.store));
+        let report = match recovery {
+            Ok(path) => format!("recovery copy written to {}", path.display()),
+            Err(error) => format!("recovery copy FAILED ({error})"),
+        };
+        Err(format!(
+            "Could not save before exit ({save_error}). {report}"
+        ))
     }
 
     // ------------------------------------------------------------------
@@ -1345,58 +1306,11 @@ impl App {
     }
 
     // ------------------------------------------------------------------
-    // Capture / inbox
-    // ------------------------------------------------------------------
-
-    pub fn commit_capture(&mut self) {
-        let text = self.capture_buf.as_str().to_string();
-        if text.trim().is_empty() {
-            return;
-        }
-        match self.store.add_capture(&text, self.capture_intent.clone()) {
-            Ok(_) => {
-                self.capture_buf.set("");
-                self.refresh_captures();
-                self.set_notice("Captured.");
-            }
-            Err(e) => self.set_notice(format!("Capture failed: {e}")),
-        }
-    }
-
-    pub fn archive_capture(&mut self, id: i64) {
-        match self.store.set_capture_status(id, CaptureStatus::Archived) {
-            Ok(()) => self.refresh_captures(),
-            Err(e) => {
-                log::warn!("could not archive capture {id}: {e}");
-                self.set_notice(format!("Could not archive capture: {e}"));
-            }
-        }
-    }
-
-    pub fn promote_capture(&mut self, id: i64) {
-        match self.store.capture_to_document(id) {
-            Ok(doc_id) => {
-                self.refresh_captures();
-                self.open_document(doc_id);
-            }
-            Err(e) => self.set_notice(format!("Could not promote capture: {e}")),
-        }
-    }
-
-    // ------------------------------------------------------------------
     // Search
     // ------------------------------------------------------------------
 
     pub fn run_search(&mut self) {
-        let q = self.search_buf.as_str().trim().to_string();
-        if q.is_empty() {
-            self.search_hits.clear();
-            return;
-        }
-        // FTS5 needs terms; quote to keep simple queries safe.
-        let query = q.replace('"', "\"\"");
-        let fts = format!("\"{query}\"");
-        match self.store.search(&fts) {
+        match self.store.search_documents(&self.search_buf.as_str()) {
             Ok(hits) => self.search_hits = hits,
             Err(e) => {
                 self.search_hits.clear();
@@ -1414,25 +1328,36 @@ impl App {
         match pending {
             Pending::None => {}
             Pending::Export { id, path } => {
-                // Export by id, not by "current": the request came from a
-                // context menu that may have targeted another note (or a
-                // trashed one). Load from the authority store.
-                match self.store.load_document(id) {
+                // The current buffer includes edits made since the last
+                // save, including a draft the user is trying to rescue.
+                let document = if self.current_doc_id == Some(id) {
+                    Ok(Some(self.editor.doc().clone()))
+                } else {
+                    self.store.load_document(id)
+                };
+                match document {
                     Ok(Some(doc)) => {
-                        let md = markdown::render(&doc);
-                        // Atomic write (ported from wisp): a crash mid-export
-                        // leaves the previous file or the new one — never a
-                        // half-written note on the user's disk.
-                        if let Err(e) = terse_store::write_atomic(&path, md.as_bytes()) {
-                            self.set_notice(format!("Export failed: {e}"));
-                        } else {
-                            self.set_notice(format!("Exported to {}", path.display()));
+                        match media::export_markdown_with_assets(&self.store, &doc, &path) {
+                            Ok(0) => self.set_notice(format!("Exported to {}", path.display())),
+                            Ok(n) => self.set_notice(format!(
+                                "Exported to {} (+{n} asset{})",
+                                path.display(),
+                                if n == 1 { "" } else { "s" }
+                            )),
+                            Err(e) => self.set_notice(e),
                         }
                     }
                     Ok(None) => self.set_notice("Note not found."),
                     Err(e) => self.set_notice(format!("Could not load note for export: {e}")),
                 }
             }
+            Pending::InsertImage { path } => match media::ingest_image_file(&self.store, &path) {
+                Ok((meta, md)) => {
+                    self.apply_command(Command::Paste { text: md });
+                    self.set_notice(format!("Image archived ({} bytes).", meta.byte_len));
+                }
+                Err(e) => self.set_notice(format!("Could not insert image: {e}")),
+            },
         }
     }
 
@@ -1445,16 +1370,22 @@ impl App {
     /// One function so the painted pixels and the repaint signature cannot
     /// disagree: `canvas_signature` hashes exactly this value.
     fn canvas_caret(&self) -> Option<terse_editor::editor::Position> {
+        if self.search_focused || self.confirm_delete.is_some() || self.settings_open {
+            return None;
+        }
         // Always pass the caret while composing: the preedit is painted at the
         // caret position and would otherwise disappear mid-composition.
-        if self.editor_view.caret_visible() || self.editor_view.preedit().is_some() {
+        if !self.settings.blink_caret
+            || self.editor_view.caret_visible()
+            || self.editor_view.preedit().is_some()
+        {
             Some(self.editor.caret())
         } else {
             None
         }
     }
 
-    /// Fingerprint of every input the canvas paint depends on (ADR-0026).
+    /// Fingerprint of every input the canvas paint depends on.
     ///
     /// The repaint decision compares this against [`Self::painted_signature`].
     /// Deriving the answer beats maintaining a `dirty` boolean at every
@@ -1481,6 +1412,8 @@ impl App {
             }
         };
         let selection = self.editor.selection();
+        mix(&self.editor.doc().id.0.to_le_bytes());
+        mix(&[self.editor_view.upstream() as u8]);
         mix(&self.editor.doc().revision.to_le_bytes());
         mix(&selection.anchor.block.0.to_le_bytes());
         mix(&(selection.anchor.offset as u64).to_le_bytes());
@@ -1504,8 +1437,26 @@ impl App {
         mix(&viewport_h.to_bits().to_le_bytes());
         mix(&scale.to_bits().to_le_bytes());
         mix(&self.settings.font_size.to_bits().to_le_bytes());
+        mix(&self.image_cache.generation().to_le_bytes());
         mix(&[u8::from(self.dark)]);
         h
+    }
+
+    /// Drain finished background image decodes into GPU textures and queue any
+    /// newly referenced `blob://` images in the current document.
+    pub fn pump_images(&mut self) {
+        let uploaded = self.image_cache.poll_uploads(self.gfx_device.as_ref());
+        let scan_key = (self.current_doc_id, self.editor.doc().revision);
+        if uploaded || self.last_blob_scan != Some(scan_key) {
+            self.last_blob_scan = Some(scan_key);
+            let refs = terse_store::blobs::extract_doc_blob_refs(self.editor.doc());
+            for hash in refs {
+                self.image_cache.request(&self.store, &hash);
+                if let Some(dims) = self.image_cache.dims_of(&hash) {
+                    self.editor_view.set_image_dims(hash, dims);
+                }
+            }
+        }
     }
 
     /// Ensure `cached_editor_dl` reflects the current document, selection,
@@ -1528,6 +1479,14 @@ impl App {
             return;
         };
         engine.set_scale(scale);
+        use terse_render::text::Family;
+        use terse_store::settings::BodyFont;
+        engine.set_default_family(match self.settings.body_font {
+            BodyFont::Sans => Family::OPTICS_TEXT_FAMILY_SANS,
+            BodyFont::Serif => Family::OPTICS_TEXT_FAMILY_SERIF,
+            BodyFont::Mono => Family::OPTICS_TEXT_FAMILY_MONO,
+        });
+        self.editor_view.configure(self.settings);
 
         let Ok(mut encoder) = optics_gfx::Encoder::new() else {
             return;
@@ -1548,8 +1507,8 @@ impl App {
         // optics-ui applies origin translation, viewport clipping, and HiDPI scale.
         // Bracket in an `optics-text` upload batch (Optics ADR-0193) so all glyph
         // rasterisations for this frame coalesce into a single per-page GPU upload.
-        let metrics: EditorMetrics = engine.batch(|| {
-            self.editor_view.paint(
+        engine.batch(|| {
+            self.editor_view.paint_with_images(
                 &mut encoder,
                 engine,
                 theme,
@@ -1560,14 +1519,13 @@ impl App {
                 viewport_w,
                 viewport_h,
                 body_px,
+                Some(&mut self.image_cache),
             )
         });
-        self.editor_view.publish_metrics(metrics);
-        self.editor_view.ensure_caret_visible(viewport_h);
 
         if let Ok(dl) = encoder.finish() {
             self.cached_editor_dl = Some(dl);
-            self.editor_dl_signature = Some(sig);
+            self.editor_dl_signature = Some(self.editor_signature(viewport_w, viewport_h, scale));
             self.editor_dl_revision = self.editor_dl_revision.wrapping_add(1).max(1);
         }
     }
@@ -1586,28 +1544,21 @@ impl App {
             earliest = Some(earliest.map_or(ms, |cur| cur.min(ms)));
         };
 
-        if self.nav == Nav::Editor && !overlay_open {
+        if self.settings.blink_caret
+            && !self.settings_open
+            && !overlay_open
+            && !self.search_focused
+            && self.confirm_delete.is_none()
+        {
             if let Some(blink_ms) = self.editor_view.next_blink_ms() {
                 arm(blink_ms);
             }
         }
-        match self.save_state {
-            SaveState::Modified => {
-                if let Some(t) = self.last_edit_at {
-                    let rem = AUTOSAVE_DELAY.saturating_sub(t.elapsed());
-                    arm(rem.as_millis().min(u32::MAX as u128) as u32);
-                }
-            }
-            SaveState::Error => {
-                if let Some(t) = self.last_save_attempt {
-                    let rem = SAVE_RETRY_DELAY.saturating_sub(t.elapsed());
-                    arm(rem.as_millis().min(u32::MAX as u128) as u32);
-                }
-            }
-            SaveState::Saved | SaveState::Saving => {}
+        if let Some(rem) = self.autosave_remaining() {
+            arm(rem.as_millis().min(u32::MAX as u128) as u32);
         }
         if let Some(t) = self.notice_at {
-            let rem = Duration::from_secs(6).saturating_sub(t.elapsed());
+            let rem = NOTICE_TTL.saturating_sub(t.elapsed());
             arm(rem.as_millis().min(u32::MAX as u128) as u32);
         }
         earliest
@@ -1634,25 +1585,24 @@ impl App {
         let mut settings = self.settings;
         settings.font_size += delta;
         self.set_settings(settings);
-        self.editor_view.invalidate_layout();
     }
 
-    /// Update persisted preferences: clamp, write through to the store's
-    /// `meta` table, and re-resolve [`App::dark`]. A failed write only
-    /// logs — settings must never take the editor down.
+    /// Only adopt the new preferences after the complete settings write commits.
     pub fn set_settings(&mut self, settings: Settings) {
-        self.settings = settings.clamped();
-        self.dark = self
-            .settings
-            .theme_mode
-            .resolve(Some(optics_window::system_prefers_dark()));
-        if let Err(e) = self.store.save_settings(&self.settings) {
+        let settings = settings.clamped();
+        if let Err(e) = self.store.save_settings(&settings) {
             log::warn!("settings save failed: {e}");
             self.set_notice(format!("Settings could not be saved: {e}"));
+            return;
         }
+        self.settings = settings;
+        self.editor_dl_signature = None;
+        self.dark = settings
+            .theme_mode
+            .resolve(Some(optics_window::system_prefers_dark()));
     }
 
-    /// Build an `optics-ui` [`Theme`] derived from Terse's layered studio palette.
+    /// Share the editor palette with native controls.
     pub fn ui_theme(&self) -> Theme {
         let base = if self.dark {
             Theme::dark()
@@ -1684,7 +1634,7 @@ impl App {
                 0.0,
                 Color::rgba(0, 0, 0, overlay_alpha),
             ))
-            .with_corner_radius(8.0)
+            .with_corner_radius(5.0)
             .with_border_width(0.0)
             .with_padding(10.0)
     }
@@ -1694,18 +1644,111 @@ fn rgba_to_color(c: Rgba) -> Color {
     Color::rgba(c.r, c.g, c.b, c.a)
 }
 
-/// The autosave policy, kept pure so it is unit-testable: a `Modified`
-/// buffer is saved once it has been idle for [`AUTOSAVE_DELAY`]; an `Error`
-/// (failed save) is retried [`SAVE_RETRY_DELAY`] after the last attempt.
-fn autosave_due(
+/// Prefer the workspace volume. If it became unwritable, a private per-user
+/// directory may still be available. Memory-only stores have no recovery path.
+fn recovery_dirs(store: &Store) -> Vec<PathBuf> {
+    let Some(parent) = store.database_path().and_then(Path::parent) else {
+        return Vec::new();
+    };
+    let relative = Path::new("recovery").join(store.workspace_id());
+    let mut dirs = vec![parent.join(&relative)];
+    if let Some(project) = directories::ProjectDirs::from("io", "terse", "Terse") {
+        dirs.push(project.data_local_dir().join(relative));
+        dirs.dedup();
+    }
+    dirs
+}
+
+/// Surface recovery copies until the user moves or removes them. A conflict
+/// must never automatically replace the stored note with the local draft.
+fn recovery_notice(dirs: &[PathBuf]) -> Option<String> {
+    let found: Vec<_> = dirs
+        .iter()
+        .filter(|dir| {
+            std::fs::read_dir(dir).is_ok_and(|entries| {
+                entries
+                    .flatten()
+                    .any(|entry| entry.path().join("draft.md").is_file())
+            })
+        })
+        .map(|path| path.display().to_string())
+        .collect();
+    if found.is_empty() {
+        return None;
+    }
+    let message = format!("Unsaved drafts available in {}", found.join(", "));
+    log::warn!("{message}");
+    Some(message)
+}
+
+/// Write source bytes first so a missing attachment or database failure can
+/// never prevent text recovery. Keep each attempt in a new private directory.
+fn write_recovery_copy(store: &Store, doc: &Doc, dirs: &[PathBuf]) -> Result<PathBuf, String> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let name = format!("note-{}-v{}-{stamp}", doc.id.0, doc.base_version);
+    let mut failures = Vec::new();
+    for root in dirs {
+        let dir = root.join(&name);
+        let draft = dir.join("draft.md");
+        let save = || -> std::io::Result<()> {
+            std::fs::create_dir_all(root)?;
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.create(&dir)?;
+            terse_store::write_atomic(&draft, doc.body_text().as_bytes())?;
+            #[cfg(unix)]
+            for ancestor in root.ancestors().take(3) {
+                std::fs::File::open(if ancestor.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    ancestor
+                })?
+                .sync_all()?;
+            }
+            Ok(())
+        };
+        if let Err(e) = save() {
+            failures.push(format!("{} ({e})", draft.display()));
+            continue;
+        }
+        if !terse_store::blobs::extract_doc_blob_refs(doc).is_empty() {
+            if let Err(e) = media::export_markdown_with_assets(store, doc, &dir.join("portable.md"))
+            {
+                log::warn!("recovered text only, could not export all attachments: {e}");
+            }
+        }
+        return Ok(draft);
+    }
+    if failures.is_empty() {
+        return Err("no recovery directory available".into());
+    }
+    Err(failures.join(", "))
+}
+
+/// Use the same policy for frame scheduling and for deciding when to save.
+fn autosave_delay(
     state: SaveState,
     since_edit: Option<Duration>,
+    dirty_age: Option<Duration>,
     since_attempt: Option<Duration>,
-) -> bool {
+) -> Option<Duration> {
     match state {
-        SaveState::Modified => since_edit.is_some_and(|d| d >= AUTOSAVE_DELAY),
-        SaveState::Error => since_attempt.is_some_and(|d| d >= SAVE_RETRY_DELAY),
-        SaveState::Saved | SaveState::Saving => false,
+        SaveState::Modified => [
+            since_edit.map(|d| AUTOSAVE_DELAY.saturating_sub(d)),
+            dirty_age.map(|d| MAX_DIRTY_AGE.saturating_sub(d)),
+        ]
+        .into_iter()
+        .flatten()
+        .min(),
+        SaveState::Error => since_attempt.map(|d| SAVE_RETRY_DELAY.saturating_sub(d)),
+        SaveState::Saved | SaveState::Saving => None,
     }
 }
 
@@ -1789,23 +1832,19 @@ mod tests {
     #[test]
     fn autosave_policy() {
         let recent = Some(Duration::from_millis(10));
-        let long_ago = Some(Duration::from_secs(60));
-        assert!(!autosave_due(SaveState::Saved, long_ago, long_ago));
-        assert!(!autosave_due(SaveState::Saving, long_ago, long_ago));
-        // Modified: only once the buffer has been idle long enough.
-        assert!(!autosave_due(SaveState::Modified, recent, None));
-        assert!(!autosave_due(SaveState::Modified, None, None));
-        assert!(autosave_due(
-            SaveState::Modified,
-            Some(AUTOSAVE_DELAY),
-            None
-        ));
-        assert!(autosave_due(SaveState::Modified, long_ago, None));
-        // Error: only after the retry backoff.
-        assert!(!autosave_due(SaveState::Error, None, recent));
-        assert!(!autosave_due(SaveState::Error, None, None));
-        assert!(autosave_due(SaveState::Error, None, Some(SAVE_RETRY_DELAY)));
-        assert!(autosave_due(SaveState::Error, None, long_ago));
+        let old = Some(Duration::from_secs(60));
+        let due = |state, idle, age, retry| {
+            autosave_delay(state, idle, age, retry) == Some(Duration::ZERO)
+        };
+        assert!(!due(SaveState::Saved, old, old, old));
+        assert!(!due(SaveState::Saving, old, old, old));
+        assert!(!due(SaveState::Modified, recent, recent, None));
+        assert!(!due(SaveState::Modified, None, None, None));
+        assert!(due(SaveState::Modified, Some(AUTOSAVE_DELAY), recent, None));
+        assert!(due(SaveState::Modified, recent, Some(MAX_DIRTY_AGE), None));
+        assert!(!due(SaveState::Error, old, old, recent));
+        assert!(!due(SaveState::Error, old, old, None));
+        assert!(due(SaveState::Error, None, None, Some(SAVE_RETRY_DELAY)));
     }
 
     #[test]
@@ -1822,6 +1861,313 @@ mod tests {
 
     fn test_app() -> App {
         App::new(Store::open_memory().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn continuous_edits_save_at_the_dirty_age_limit() {
+        let mut app = test_app();
+        app.apply_command(Command::InsertText { text: "A".into() });
+        app.dirty_since = Some(Instant::now() - MAX_DIRTY_AGE);
+        app.apply_command(Command::InsertText { text: "B".into() });
+        assert_eq!(app.next_wake_ms(false), Some(1));
+        app.maybe_autosave();
+        assert_eq!(app.save_state, SaveState::Saved);
+        assert_eq!(app.dirty_since, None);
+        let loaded = app
+            .store
+            .load_document(app.editor.doc().id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.body_text(), "AB");
+        assert_eq!(loaded.base_version, app.editor.doc().base_version);
+    }
+
+    #[test]
+    fn saved_edits_undo_and_redo_use_the_latest_version() {
+        let mut app = test_app();
+        app.apply_command(Command::SplitBlock {
+            continue_markers: false,
+        });
+        let next = app.editor.doc().next_block_id();
+        app.flush_if_dirty().unwrap();
+        app.undo();
+        assert_eq!(app.editor.doc().next_block_id(), next);
+        app.flush_if_dirty().unwrap();
+        app.redo();
+        app.flush_if_dirty().unwrap();
+        let loaded = app
+            .store
+            .load_document(app.editor.doc().id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.base_version, 3);
+        assert_eq!(loaded.next_block_id(), next);
+        assert_eq!(loaded.blocks, app.editor.doc().blocks);
+    }
+
+    #[test]
+    fn conflict_on_exit_saves_a_discoverable_draft_without_overwriting_the_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("notes.sqlite");
+        let mut app = App::new(Store::create(&db).unwrap()).unwrap();
+        let id = app.editor.doc().id;
+        let mut other = app.store.load_document(id).unwrap().unwrap();
+        other.blocks[0].text = "stored".into();
+        app.store.save_document(&other).unwrap();
+        app.apply_command(Command::InsertText {
+            text: "unsaved".into(),
+        });
+        app.new_document();
+        assert_eq!(app.current_doc_id, Some(id));
+        assert_eq!(app.save_state, SaveState::Error);
+        assert!(app.autosave_remaining().is_none());
+        let error = app.finish_saving().unwrap_err();
+        let recovery_dir = recovery_dirs(&app.store).remove(0);
+        let bundle = std::fs::read_dir(&recovery_dir)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let draft = bundle.join("draft.md");
+        assert!(error.contains(&draft.display().to_string()));
+        assert_eq!(std::fs::read_to_string(draft).unwrap(), "unsaved");
+        drop(app);
+        let reopened = App::new(Store::open_existing(&db).unwrap()).unwrap();
+        assert_eq!(reopened.editor.doc().body_text(), "stored");
+        assert!(
+            reopened
+                .notice
+                .unwrap()
+                .contains(&recovery_dir.display().to_string())
+        );
+    }
+
+    #[test]
+    fn recovery_falls_back_if_the_workspace_dir_is_unwritable() {
+        let app = test_app();
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("file");
+        std::fs::write(&file, b"untouched").unwrap();
+        let dirs = [file.clone(), root.path().join("fallback")];
+        let copy = write_recovery_copy(&app.store, app.editor.doc(), &dirs).unwrap();
+        assert!(copy.starts_with(&dirs[1]));
+        assert_eq!(std::fs::read(file).unwrap(), b"untouched");
+    }
+
+    #[test]
+    fn recovery_preserves_source_even_when_an_attachment_is_unavailable() {
+        let app = test_app();
+        let root = tempfile::tempdir().unwrap();
+        let dirs = [root.path().join("recovery")];
+        let mut draft = app.editor.doc().clone();
+        let hash = app
+            .store
+            .put_blob(b"image", "image/png", None)
+            .unwrap()
+            .hash;
+        draft.blocks[0].text = format!("## 笔记\n\n![image]({})", hash.uri());
+        let copy = write_recovery_copy(&app.store, &draft, &dirs).unwrap();
+        let assets_dir = copy.parent().unwrap().join("portable_assets");
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), draft.body_text());
+        assert_eq!(
+            std::fs::read(assets_dir.join(format!("{hash}.png"))).unwrap(),
+            b"image"
+        );
+        draft.blocks[0]
+            .text
+            .push_str(&format!("\n![missing](blob://{})", "a".repeat(64)));
+        let next = write_recovery_copy(&app.store, &draft, &dirs).unwrap();
+        assert_eq!(std::fs::read_to_string(next).unwrap(), draft.body_text());
+        assert!(!std::fs::read_to_string(copy).unwrap().contains("missing"));
+    }
+
+    #[test]
+    fn an_export_of_the_open_note_includes_unsaved_changes() {
+        let mut app = test_app();
+        let id = app.editor.doc().id;
+        app.apply_command(Command::InsertText {
+            text: "unsaved".into(),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("draft.md");
+        app.pending = Pending::Export {
+            id,
+            path: path.clone(),
+        };
+        app.apply_pending();
+        assert!(std::fs::read_to_string(path).unwrap().contains("unsaved"));
+        assert_eq!(app.save_state, SaveState::Modified);
+        assert!(
+            app.store
+                .load_document(id)
+                .unwrap()
+                .unwrap()
+                .body_text()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn failed_settings_write_preserves_the_committed_preferences() {
+        let mut app = test_app();
+        let old = app.settings;
+        app.store
+            .conn()
+            .execute_batch("PRAGMA query_only = ON")
+            .unwrap();
+        app.adjust_font_size(1.);
+        assert_eq!(app.settings.font_size, old.font_size);
+        assert!(app.notice.unwrap().contains("could not be saved"));
+    }
+
+    #[test]
+    fn escape_dismisses_delete_dialog_without_touching_the_note() {
+        let mut app = test_app();
+        let id = app.current_doc_id.unwrap();
+        app.trash_note(id);
+        app.sidebar = Sidebar::Trash;
+        app.confirm_delete = Some(id);
+        let mut ui = optics_ui::Ui::headless().unwrap();
+        app.icons = ChromeIcons::register(&mut ui);
+        let mut input = Input::new((800., 600.), 0.016);
+        for _ in 0..2 {
+            ui.frame(&input, |f| chrome::build(f, &mut app));
+        }
+        assert_eq!(app.confirm_delete, Some(id));
+        input.push_key(key::ESCAPE, true, false);
+        ui.frame(&input, |f| app.consume_input(f, &input));
+        assert!(app.confirm_delete.is_none());
+        assert_eq!(app.store.list_trashed().unwrap()[0].id, id);
+    }
+
+    #[test]
+    fn search_shortcut_focuses_field_and_settings_leave_note_untouched() {
+        use optics_app::{HeadlessApp, HeadlessConfig};
+        let state = RefCell::new(test_app());
+        let mut host = HeadlessApp::builder(
+            Config::new("Terse").unwrap().size(980, 700),
+            HeadlessConfig::cpu(),
+        )
+        .on_start(|host| {
+            let mut app = state.borrow_mut();
+            app.icons = ChromeIcons::register(&mut host.ui());
+            app.ui = Some(host.ui());
+            true
+        })
+        .on_stop(|_| state.borrow_mut().ui = None)
+        .start(|f, i| {
+            let mut app = state.borrow_mut();
+            app.consume_input(f, i);
+            chrome::build(f, &mut app);
+        })
+        .unwrap();
+        host.step_frames(2, 0.016).unwrap();
+        host.press_key(b'f' as i32, mods::CTRL).unwrap();
+        host.step_frames(2, 0.016).unwrap();
+        assert!(state.borrow().search_focused);
+        host.type_text("sunrise").unwrap();
+        host.step_frames(2, 0.016).unwrap();
+        assert_eq!(state.borrow().search_buf.as_str(), "sunrise");
+        host.press_key(b',' as i32, mods::CTRL).unwrap();
+        host.step_frames(2, 0.016).unwrap();
+        assert!(state.borrow().settings_open);
+        host.click(optics_ui::A11yRole::Button, "+").unwrap();
+        host.step_frames(2, 0.016).unwrap();
+        assert_eq!(state.borrow().settings.font_size, 18.);
+        assert_eq!(state.borrow().store.load_settings().unwrap().font_size, 18.);
+        host.type_text("ignored").unwrap();
+        host.press_key(key::ESCAPE, 0).unwrap();
+        host.step_frames(2, 0.016).unwrap();
+        assert!(!state.borrow().settings_open);
+        assert!(state.borrow().editor.doc().body_text().is_empty());
+    }
+
+    #[test]
+    fn workspace_preferences_survive_reopening_and_enter_is_undoable() {
+        let mut app = test_app();
+        let settings = Settings {
+            continue_markers: false,
+            open_sidebar: false,
+            blink_caret: false,
+            body_font: terse_store::settings::BodyFont::Serif,
+            ..app.settings
+        };
+        app.set_settings(settings);
+        let mut app = App::new_for_test(app.store);
+        assert_eq!(app.settings, settings);
+        assert!(!app.sidebar_open);
+        app.editor.insert_text("- apples");
+        let mut ui = optics_ui::Ui::headless().unwrap();
+        let mut input = Input::new((980., 700.), 0.016);
+        input.push_key(key::RETURN, true, false);
+        ui.frame(&input, |f| app.consume_input(f, &input));
+        assert_eq!(app.editor.doc().body_text(), "- apples\n");
+        app.undo();
+        assert_eq!(app.editor.doc().body_text(), "- apples");
+        app.redo();
+        assert_eq!(app.editor.doc().body_text(), "- apples\n");
+    }
+
+    #[test]
+    fn sidebar_search_owns_typing_and_deletion() {
+        let mut app = test_app();
+        let mut ui = optics_ui::Ui::headless().unwrap();
+        app.editor.insert_text("draft");
+        app.search_focused = true;
+        assert!(app.canvas_caret().is_none());
+        let mut input = Input::new((800., 600.), 0.016);
+        input
+            .set_text("search")
+            .push_key(key::BACKSPACE, true, false);
+        ui.frame(&input, |f| app.consume_input(f, &input));
+        assert_eq!(app.editor.doc().body_text(), "draft");
+    }
+
+    #[test]
+    fn sidebar_search_tracks_notes_and_trash_across_restart() {
+        let mut app = test_app();
+        let id = app.current_doc_id.unwrap();
+        app.apply_command(Command::InsertText {
+            text: "Springtime".into(),
+        });
+        app.save_now();
+        app.store
+            .add_capture("Springtime", terse_store::CaptureIntent::JustSave)
+            .unwrap();
+        app.search_buf.set("Spr");
+        app.run_search();
+        assert_eq!(app.search_hits.len(), 1);
+        assert_eq!(app.search_hits[0].id, id.0);
+        app.new_document();
+        app.search_buf.set("Spr");
+        app.run_search();
+        app.trash_note(id);
+        assert!(app.search_hits.is_empty());
+        let mut app = App::new_for_test(app.store);
+        assert_eq!(app.trashed[0].id, id);
+        app.search_buf.set("Spr");
+        app.restore_note(id);
+        assert_eq!(app.search_hits.len(), 1);
+        assert_eq!(app.store.list_captures().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn shift_up_after_list_continuation_preserves_anchor_before_layout() {
+        let mut app = test_app();
+        app.editor.insert_text("- sdfads");
+        let first = app.editor.caret().block;
+        app.editor.split_block();
+        let anchor = app.editor.caret();
+        assert_eq!(anchor.offset, 2);
+        app.move_vertical(true, true);
+        assert_eq!(app.editor.selection().anchor, anchor);
+        assert_eq!(
+            app.editor.caret(),
+            terse_editor::editor::Position::new(first, 2)
+        );
+        app.move_vertical(false, true);
+        assert_eq!(app.editor.selection(), Selection::caret(anchor));
     }
 
     /// The full note-deletion lifecycle against a real (in-memory) store:
@@ -1864,6 +2210,71 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_stale_open_request_cannot_install_a_trash_preview() {
+        let mut app = test_app();
+        let removed = app.editor.doc().id;
+        app.trash_note(removed);
+        let replacement = app.editor.doc().id;
+        app.apply_command(Command::InsertText {
+            text: "keep".into(),
+        });
+        app.open_document(removed);
+        assert_eq!(app.current_doc_id, Some(replacement));
+        assert_eq!(app.editor.doc().body_text(), "keep");
+        assert!(app.history.can_undo());
+        assert_eq!(app.store.list_trashed().unwrap()[0].id, removed);
+        app.restore_note(removed);
+        app.open_document(removed);
+        assert_eq!(app.current_doc_id, Some(removed));
+        assert!(!app.history.can_undo());
+    }
+
+    #[test]
+    fn failed_replacement_keeps_the_active_draft_and_rolls_back_the_trash() {
+        let mut app = test_app();
+        let original = app.editor.doc().id;
+        app.apply_command(Command::InsertText {
+            text: "stored".into(),
+        });
+        app.flush_if_dirty().unwrap();
+        let version = app.editor.doc().base_version;
+        app.apply_command(Command::InsertText {
+            text: " edit".into(),
+        });
+        app.store
+            .conn()
+            .execute_batch(
+                "CREATE TRIGGER no_replacement BEFORE INSERT ON documents
+             BEGIN SELECT RAISE(ABORT, 'could not allocate a note'); END;",
+            )
+            .unwrap();
+
+        app.trash_note(original);
+        assert_eq!(app.current_doc_id, Some(original));
+        assert_eq!(app.editor.doc().body_text(), "stored edit");
+        assert_eq!(app.save_state, SaveState::Modified);
+        assert!(app.notice.as_deref().unwrap().contains("Could not trash"));
+        assert!(app.store.list_trashed().unwrap().is_empty());
+        assert_eq!(app.store.list_documents().unwrap()[0].id, original);
+        assert_eq!(app.store.search_documents("stored").unwrap().len(), 1);
+        let persisted = app.store.load_document(original).unwrap().unwrap();
+        assert_eq!(persisted.base_version, version);
+        assert_eq!(persisted.body_text(), "stored");
+
+        app.store
+            .conn()
+            .execute_batch("DROP TRIGGER no_replacement")
+            .unwrap();
+        app.trash_note(original);
+        assert_ne!(app.current_doc_id, Some(original));
+        assert_eq!(app.save_state, SaveState::Saved);
+        let trashed = app.store.load_document(original).unwrap().unwrap();
+        assert_eq!(trashed.body_text(), "stored edit");
+        assert_eq!(trashed.base_version, version + 2);
+        assert_eq!(app.store.list_trashed().unwrap()[0].id, original);
+    }
+
     /// Trashing the last remaining note seeds a fresh one so the editor is
     /// never left without a document.
     #[test]
@@ -1900,8 +2311,7 @@ mod tests {
         });
         assert_eq!(app.save_state, SaveState::Modified);
 
-        // Break persistence: a document id that does not exist makes the
-        // block insert violate the foreign key, so the save fails.
+        // An unrelated active id must never redirect writes to another note.
         app.current_doc_id = Some(DocId(1_000_000));
         app.new_document();
 
@@ -1927,15 +2337,16 @@ mod tests {
     /// `Error` state and recovers.
     #[test]
     fn autosave_retries_from_error() {
-        let mut app = test_app();
-        app.new_document();
-        let original_id = app.current_doc_id.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("locked.sqlite");
+        let mut app = App::new(Store::create(&path).unwrap()).unwrap();
+        let original_id = app.editor.doc().id;
         app.apply_command(Command::InsertText {
             text: "retry me".into(),
         });
-
-        // First attempt fails -> Error.
-        app.current_doc_id = Some(DocId(1_000_000));
+        app.store.conn().busy_timeout(Duration::ZERO).unwrap();
+        let other = rusqlite::Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
         app.last_edit_at = Some(Instant::now() - Duration::from_secs(2));
         app.maybe_autosave();
         assert_eq!(app.save_state, SaveState::Error);
@@ -1945,7 +2356,8 @@ mod tests {
         assert_eq!(app.save_state, SaveState::Error);
 
         // ...but after it (and with a healthy store) the retry lands.
-        app.current_doc_id = Some(original_id);
+        assert!(app.autosave_remaining().is_some());
+        other.execute_batch("ROLLBACK").unwrap();
         app.last_save_attempt = Some(Instant::now() - SAVE_RETRY_DELAY - Duration::from_millis(50));
         app.maybe_autosave();
         assert_eq!(app.save_state, SaveState::Saved);
@@ -1953,92 +2365,8 @@ mod tests {
         assert!(saved.body_text().contains("retry me"));
     }
 
-    /// A corrupt database file is moved aside and recreated empty.
-    #[test]
-    fn corrupt_db_is_quarantined_and_recreated() {
-        let dir = std::env::temp_dir().join(format!("terse-app-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let db = dir.join("workspace.sqlite");
-        std::fs::write(&db, b"this is not a sqlite database").unwrap();
-
-        // Sanity check: opening it really does fail.
-        assert!(Store::open(&db).is_err());
-
-        let store = App::quarantine_and_reopen(&db).unwrap();
-        assert_eq!(store.health().unwrap(), terse_store::Health::Healthy);
-        // A fresh db exists at the original path...
-        assert!(db.exists());
-        // ...and the corrupt file was kept under a .corrupt-<ts> name.
-        let moved: Vec<_> = std::fs::read_dir(&dir)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .starts_with("workspace.sqlite.corrupt-")
-            })
-            .collect();
-        assert_eq!(moved.len(), 1);
-
-        drop(store);
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    /// Startup snapshots: written on schedule, skipped while the newest one
-    /// is fresh, pruned down to the newest few.
-    #[test]
-    fn rolling_backup_snapshots_and_prunes() {
-        let dir = std::env::temp_dir().join(format!("terse-backup-rot-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let store = Store::open_memory().unwrap();
-        store.create_document("snap").unwrap();
-        let count = |dir: &std::path::Path| {
-            std::fs::read_dir(dir.join("backups"))
-                .map(|rd| rd.flatten().count())
-                .unwrap_or(0)
-        };
-
-        // First call writes a snapshot; an immediate second call skips it
-        // because the newest snapshot's filename timestamp is fresh.
-        App::rolling_backup(&store, &dir);
-        assert_eq!(count(&dir), 1);
-        App::rolling_backup(&store, &dir);
-        assert_eq!(count(&dir), 1);
-
-        // Replace with six ancient snapshots: the gate must pass and the
-        // rotation must prune to the newest five (the fresh one wins).
-        // Names use 10-digit unix timestamps so lexicographic order matches
-        // chronological order.
-        std::fs::remove_dir_all(dir.join("backups")).ok();
-        let backups = dir.join("backups");
-        std::fs::create_dir_all(&backups).unwrap();
-        for ts in 1_000_000_001u64..=1_000_000_006 {
-            std::fs::write(backups.join(format!("workspace-{ts}.sqlite")), b"old").unwrap();
-        }
-        App::rolling_backup(&store, &dir);
-        assert_eq!(count(&dir), 5);
-        assert!(!backups.join("workspace-1000000001.sqlite").exists());
-        assert!(!backups.join("workspace-1000000002.sqlite").exists());
-        assert!(backups.join("workspace-1000000006.sqlite").exists());
-        // The newest snapshot is a real, openable database.
-        let mut names: Vec<_> = std::fs::read_dir(&backups)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .collect();
-        names.sort();
-        let newest = names.last().unwrap();
-        assert_eq!(
-            Store::open(newest).unwrap().health().unwrap(),
-            terse_store::Health::Healthy
-        );
-
-        drop(store);
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
     /// The repaint decision is derived from canvas state, not from a flag each
-    /// mutation site has to remember (ADR-0026). Every way a document can
+    /// mutation site has to remember. Every way a document can
     /// change must move the signature — including the ones that reach the
     /// document *without* going through `apply_command`.
     #[test]
@@ -2190,5 +2518,72 @@ mod tests {
         app.apply_command(Command::DeleteWord);
         assert_eq!(app.editor.doc().blocks[0].text, " beta ");
         assert_eq!(app.editor.caret().offset, 0);
+    }
+
+    #[test]
+    fn select_all_copy_replace_and_undo_keep_source_and_focus() {
+        let mut app = test_app();
+        app.apply_command(Command::InsertText {
+            text: "**one**".into(),
+        });
+        app.apply_command(Command::SplitBlock {
+            continue_markers: true,
+        });
+        app.apply_command(Command::InsertText {
+            text: "中文".into(),
+        });
+        let mut ui = optics_ui::Ui::headless().unwrap();
+        ui.frame(&Input::new((640., 480.), 0.016), |frame| {
+            app.handle_key(frame, b'a' as i32, true, false, false);
+        });
+        let original = app.editor.selection();
+        assert_eq!(app.selection_text().as_deref(), Some("**one**\n中文"));
+        let counts = app.note_counts();
+        app.apply_command(Command::InsertText { text: "x".into() });
+        assert_eq!(app.note_counts(), (1, 1));
+        app.undo();
+        assert_eq!(app.editor.selection(), original);
+        assert_eq!(app.note_counts(), counts);
+        app.redo();
+        assert_eq!(app.editor.doc().body_text(), "x");
+        assert_eq!(app.editor.caret().offset, 1);
+    }
+
+    #[test]
+    fn ime_commit_is_one_undo_step_and_return_does_not_split_the_block() {
+        let mut app = test_app();
+        let mut ui = optics_ui::Ui::headless().unwrap();
+        for (text, preedit) in [("a", ""), ("", "zhong"), ("中", ""), ("b", "")] {
+            let mut input = Input::new((640., 480.), 0.016);
+            input
+                .set_text(text)
+                .set_preedit(preedit, preedit.len() as u32, 0, 0);
+            if text == "中" {
+                input.push_key(key::RETURN, true, false);
+            }
+            ui.frame(&input, |frame| app.consume_input(frame, &input));
+        }
+        assert_eq!(app.editor.doc().body_text(), "a中b");
+        app.undo();
+        assert_eq!(app.editor.doc().body_text(), "a中");
+        app.undo();
+        assert_eq!(app.editor.doc().body_text(), "a");
+        assert_eq!(app.editor.caret().offset, 1);
+    }
+
+    #[test]
+    fn switching_documents_drops_transient_view_state() {
+        let mut app = test_app();
+        let first = app.editor.doc().id;
+        let signature = app.canvas_signature();
+        app.editor_view.set_preedit(Some(("未提交".into(), 3)));
+        app.editor_view.scroll_by(-300.);
+        app.goal_column = Some(SourceColumn::at("abc", 2));
+        app.new_document();
+        assert_ne!(app.editor.doc().id, first);
+        assert_ne!(app.canvas_signature(), signature);
+        assert!(app.editor_view.preedit().is_none());
+        assert_eq!(app.editor_view.scroll_offset(), 0.);
+        assert!(app.goal_column.is_none());
     }
 }

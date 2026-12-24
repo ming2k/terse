@@ -1,0 +1,90 @@
+name: Persistence
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # PRs use the target commit. A first push has no earlier tree to compare.
+  BASE: ${{ github.event.pull_request.base.sha || (github.event.before != '0000000000000000000000000000000000000000' && github.event.before) || github.sha }}
+
+jobs:
+  core:
+    name: Recovery / ${{ matrix.os }} / Rust ${{ matrix.rust }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest, windows-latest]
+        rust: [stable]
+        include:
+          - os: ubuntu-24.04
+            rust: 1.85.0
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: rustup toolchain install ${{ matrix.rust }} --profile minimal
+      - name: Compare historical fixtures and replay the storage contracts
+        shell: bash
+        env:
+          RUSTUP_TOOLCHAIN: ${{ matrix.rust }}
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python -B scripts/check_persistence.py --base "$BASE"
+          else
+            python3 -B scripts/check_persistence.py --base "$BASE"
+          fi
+
+  desktop:
+    name: Desktop and isolated CLI recovery
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      CC: clang-19
+      CXX: clang++-19
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the gate itself and the canonical dependency graph
+        run: |
+          python3 -B -m unittest discover -s scripts/tests -t scripts -v
+          python3 -B scripts/dev.py verify-graph
+          cargo fmt --all -- --check
+      - name: Prepare the native build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang-19 libclang-19-dev ninja-build pkg-config \
+            libvulkan-dev mesa-vulkan-drivers spirv-tools libfreetype-dev \
+            libharfbuzz-dev libfontconfig1-dev libfribidi-dev libwayland-dev \
+            wayland-protocols libxkbcommon-dev libsystemd-dev fonts-noto-cjk
+          pipx install 'meson==1.8.5'
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Verify the pinned shader compiler before extraction
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl --fail --location --retry 3 --proto '=https' -o slang.tar.gz \
+            https://github.com/shader-slang/slang/releases/download/v2026.21/slang-2026.21-linux-x86_64.tar.gz
+          echo '691f9341e5bec099eec97ee30a83bcbef541cee7fe3b4de68a821d42f9506c2f  slang.tar.gz' | sha256sum -c -
+          mkdir slang
+          tar -xzf slang.tar.gz -C slang
+          echo "$RUNNER_TEMP/slang/bin" >> "$GITHUB_PATH"
+      - name: Exercise the desktop lifecycle and recovery from a detached backup
+        run: |
+          export LD_LIBRARY_PATH="$RUNNER_TEMP/slang/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          cargo doc --locked --no-deps -p terse-editor -p terse-store
+          ./scripts/with-optics.sh python3 -B scripts/check_persistence.py --full --base "$BASE"
+          ./scripts/with-optics.sh cargo clippy --workspace --all-targets --locked -- -D warnings
+          ./scripts/with-optics.sh cargo build --locked --release --bin terse
+          scripts/check-optics-link.sh --expect static target/release/terse

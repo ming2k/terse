@@ -20,7 +20,7 @@
 //!    while the user is still typing.
 //!
 //! Because indexing and querying must agree, both derive from the same
-//! segmentation rule ([`segment`]). That agreement is the invariant: a term
+//! segmentation rule (`segment`). That agreement is the invariant: a term
 //! `Matcher` emits is always a token `IndexText` produced.
 
 /// Longest run of terms a single query may express. A guard against a paste of
@@ -194,8 +194,24 @@ mod tests {
     fn matcher_is_immune_to_fts_syntax() {
         // Every one of these is meaningful (or fatal) to FTS5 unquoted.
         let cases = [
-            "\"", "\"\"", "a\"b", "(", ")", "*", "-", "-x", "NEAR(a,b)", "a:b", "^", "{}", "\\",
-            "AND", "OR", "NOT", "a AND b", "rust\" or \"",
+            "\"",
+            "\"\"",
+            "a\"b",
+            "(",
+            ")",
+            "*",
+            "-",
+            "-x",
+            "NEAR(a,b)",
+            "a:b",
+            "^",
+            "{}",
+            "\\",
+            "AND",
+            "OR",
+            "NOT",
+            "a AND b",
+            "rust\" or \"",
         ];
         for c in cases {
             if let Some(m) = Matcher::new(c) {

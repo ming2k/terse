@@ -20,6 +20,12 @@ if [ -n "$(git ls-files -- .cargo/config .cargo/config.toml)" ]; then
     exit 1
 fi
 
+# Compare the proposed index to HEAD, including partial commits. The full
+# fault suite also runs in CI where no local hook installation is required.
+if ! git diff --cached --quiet -- crates/terse-store/src/schema.rs crates/terse-store/tests/fixtures; then
+    python3 -B scripts/check_persistence.py --staged
+fi
+
 mode=$(python3 -B scripts/dev.py mode)
 if [ "$mode" = local ]; then
     if git diff --cached -U0 -- Cargo.toml | grep -Eq '^\+version = "'; then

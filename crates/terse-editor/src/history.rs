@@ -14,15 +14,14 @@
 //!
 //! Restoring a snapshot never rolls [`Doc`]'s `revision`
 //! backward: undo/redo stamp the returned doc with a fresh revision above
-//! everything seen so far, keeping the monotonic-revision contract in
-//! `lib.rs` (staleness detection, revision-keyed caches, persisted
-//! max(revision)) intact.
+//! everything seen so far. The last acknowledged version and the block-id
+//! allocator also survive every jump through the history.
 
 use std::time::{Duration, Instant};
 
 use crate::Revision;
 use crate::editor::Selection;
-use crate::model::Doc;
+use crate::model::{BlockId, Doc};
 use crate::tx::{Command, Transaction};
 
 /// Maximum undo entries retained.
@@ -55,6 +54,8 @@ pub struct History {
     /// Highest doc revision seen in any recorded transaction; restored
     /// snapshots are stamped above it to keep revisions monotonic.
     high_water: Revision,
+    base_version: u64,
+    next_block_id: BlockId,
     last_command: Option<Command>,
     last_at: Option<Instant>,
 }
@@ -72,6 +73,8 @@ impl History {
             redo: Vec::new(),
             retained_bytes: 0,
             high_water: 0,
+            base_version: 0,
+            next_block_id: BlockId::FIRST,
             last_command: None,
             last_at: None,
         }
@@ -89,10 +92,29 @@ impl History {
         !self.redo.is_empty()
     }
 
+    /// Saves can occur between any two commands, including undo and redo.
+    pub fn mark_persisted(&mut self, version: u64) {
+        self.base_version = self.base_version.max(version);
+    }
+
     /// Record a freshly-applied transaction. Coalesces with the top of the
     /// undo stack when `cmd.coalesces_with(prev)` is true and the time window
     /// has not elapsed.
     pub fn push(&mut self, tx: Transaction) {
+        // A new editor or a reload must not inherit another buffer's undo
+        // snapshots, acknowledged version or block allocator. The redo stack
+        // is the only remaining record of the origin after undoing all edits.
+        if self
+            .undo
+            .last()
+            .or_else(|| self.redo.last())
+            .is_some_and(|entry| {
+                !entry.tx.after_doc.same_origin(&tx.before_doc)
+                    || tx.before_doc.revision != self.high_water
+            })
+        {
+            self.clear();
+        }
         let now = Instant::now();
         let command = tx.command.clone();
         let after_sel = tx.after_sel;
@@ -100,24 +122,34 @@ impl History {
             .high_water
             .max(tx.before_doc.revision)
             .max(tx.after_doc.revision);
-        let mut coalesced = false;
-        if let (Some(prev_cmd), Some(last)) = (self.last_command.clone(), self.last_at) {
-            if now.duration_since(last) <= COALESCE_WINDOW
-                && tx.command.coalesces_with(&prev_cmd)
-                && !self.undo.is_empty()
-            {
-                // Replace the after-state of the top entry; keep its before-state.
-                let top = self.undo.last_mut().unwrap();
-                let old_after = doc_estimate(&top.tx.after_doc);
-                let new_after = doc_estimate(&tx.after_doc);
-                top.tx.after_doc = tx.after_doc.clone();
-                top.tx.after_sel = after_sel;
-                top.bytes = top.bytes - old_after + new_after;
-                self.retained_bytes = self.retained_bytes - old_after + new_after;
-                coalesced = true;
-            }
-        }
-        if !coalesced {
+        self.mark_persisted(tx.after_doc.base_version);
+        self.next_block_id = self
+            .next_block_id
+            .max(tx.before_doc.next_block_id())
+            .max(tx.after_doc.next_block_id());
+        // A time window alone would merge a selection replacement or a
+        // click elsewhere into the preceding typing run, losing its undo caret.
+        let adjacent = self
+            .last_at
+            .is_some_and(|last| now.duration_since(last) <= COALESCE_WINDOW)
+            && self
+                .last_command
+                .as_ref()
+                .is_some_and(|prev| command.coalesces_with(prev))
+            && tx.before_sel.is_caret();
+        if let Some(top) = self.undo.last_mut().filter(|top| {
+            adjacent
+                && top.tx.before_sel.is_caret()
+                && top.tx.after_sel == tx.before_sel
+                && top.tx.after_doc.revision == tx.before_doc.revision
+        }) {
+            let old_after = doc_estimate(&top.tx.after_doc);
+            let new_after = doc_estimate(&tx.after_doc);
+            top.tx.after_doc = tx.after_doc;
+            top.tx.after_sel = after_sel;
+            top.bytes = top.bytes - old_after + new_after;
+            self.retained_bytes = self.retained_bytes - old_after + new_after;
+        } else {
             let bytes = entry_estimate(&tx);
             self.undo.push(Entry { tx, bytes });
             self.retained_bytes += bytes;
@@ -160,6 +192,8 @@ impl History {
     fn restored(&mut self, mut doc: Doc) -> Doc {
         let rev = self.high_water.max(doc.revision).saturating_add(1);
         doc.revision = rev;
+        doc.mark_persisted(self.base_version);
+        doc.retain_block_ids(self.next_block_id);
         self.high_water = rev;
         doc
     }
@@ -176,6 +210,8 @@ impl History {
         self.redo.clear();
         self.retained_bytes = 0;
         self.high_water = 0;
+        self.base_version = 0;
+        self.next_block_id = BlockId::FIRST;
         self.last_command = None;
         self.last_at = None;
     }
@@ -281,7 +317,15 @@ mod tests {
         let mut e = ed();
         let mut h = History::new();
         h.push(Transaction::apply(&mut e, Command::InsertText { text: "a".into() }).unwrap());
-        h.push(Transaction::apply(&mut e, Command::SplitBlock).unwrap());
+        h.push(
+            Transaction::apply(
+                &mut e,
+                Command::SplitBlock {
+                    continue_markers: true,
+                },
+            )
+            .unwrap(),
+        );
         assert_eq!(h.undo.len(), 2);
     }
 
@@ -307,6 +351,73 @@ mod tests {
             *e.doc_mut() = doc;
         }
         assert_eq!(e.doc().blocks[0].text, "ab");
+    }
+
+    #[test]
+    fn history_keeps_the_latest_ack_and_allocation_cursor() {
+        let mut e = ed();
+        let mut h = History::new();
+        e.doc_mut().mark_persisted(8);
+        h.push(
+            Transaction::apply(
+                &mut e,
+                Command::SplitBlock {
+                    continue_markers: false,
+                },
+            )
+            .unwrap(),
+        );
+        let next = e.doc().next_block_id();
+        h.mark_persisted(9);
+        let (mut doc, _) = h.undo().unwrap();
+        assert_eq!(doc.base_version, 9);
+        assert_eq!(doc.reserve_id(), next);
+        h.mark_persisted(10);
+        let (doc, _) = h.redo().unwrap();
+        assert_eq!(doc.base_version, 10);
+        assert_eq!(doc.next_block_id(), next);
+    }
+
+    #[test]
+    fn reused_history_cannot_transfer_receipts_or_undo_across_sessions() {
+        let loaded = |session, version| {
+            Editor::new(Doc::from_loaded(
+                DocId(1),
+                vec![crate::Block::new_paragraph(BlockId::FIRST)],
+                version,
+                BlockId(2),
+                [session; 16],
+            ))
+        };
+        for undo_all in [false, true] {
+            let mut history = History::new();
+            let mut a = loaded(1, 42);
+            history.push(
+                Transaction::apply(
+                    &mut a,
+                    Command::SplitBlock {
+                        continue_markers: false,
+                    },
+                )
+                .unwrap(),
+            );
+            if undo_all {
+                history.undo().unwrap();
+            }
+            let mut b = loaded(2, 3);
+            // Colliding edit counters must not hide a change of session.
+            b.doc_mut().revision = history.high_water;
+            b.doc_mut().mark_persisted(2);
+            assert_eq!(b.doc().base_version, 3);
+            history.push(
+                Transaction::apply(&mut b, Command::InsertText { text: "b".into() }).unwrap(),
+            );
+            let (restored, _) = history.undo().unwrap();
+            assert!(restored.belongs_to([2; 16]));
+            assert_eq!(restored.base_version, 3);
+            assert_eq!(restored.next_block_id(), BlockId(2));
+            assert!(!history.can_undo());
+        }
     }
 
     #[test]

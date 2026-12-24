@@ -1,26 +1,21 @@
 //! Terse desktop client — the `optics-app` application shell.
 //!
-//! Wires the document model, storage, renderer and the four-way navigation
-//! (Today / Inbox / Library / Editor) onto the Optics stack (`optics-app`,
-//! `optics-window`, `optics-ui`, `optics-gfx`, `optics-text`).
-//!
-//! Layout: a fixed activity strip on the left + a flexible content region.
-//! The content region paints either `optics-ui` chrome (Today/Inbox/Library) or
-//! a custom vector canvas editor (the document view). Per `optics-app`'s
-//! contract, the `record` closure records host canvas content into a display
-//! list that is composited *under* the UI chrome.
+//! The notes sidebar and editor viewport share one Optics frame.
 
 mod app;
 mod chrome;
 mod cli;
 mod editor_view;
 mod icons;
-mod instance_lock;
+mod image_cache;
+mod media;
+mod preferences;
 mod workspace;
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 
-use std::path::{Path, PathBuf};
+use terse_store::Store;
 
 /// Install a panic hook that writes a crash log into the terse config dir
 /// and echoes the panic to stderr. Ported from wisp's `main.rs`: the release
@@ -69,24 +64,46 @@ fn crash_log_dir() -> Option<PathBuf> {
         .map(|d| d.config_dir().join("crashlogs").to_path_buf())
 }
 
-/// Resolve the workspace directory (and the lock that guards it) for the
-/// requested `--db` override or the platform default. Returns the data dir
-/// (lock parent) and the database path.
-fn resolve_workspace(db_override: Option<&Path>) -> (PathBuf, PathBuf) {
-    if let Some(db) = db_override {
-        let data_dir = db
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| std::path::PathBuf::from("."));
-        (data_dir, db.to_path_buf())
-    } else {
-        let dir = directories::ProjectDirs::from("io", "terse", "Terse")
-            .expect("cannot resolve user data directory");
-        let data_dir = dir.data_dir().to_path_buf();
-        let db = data_dir.join("workspace.sqlite");
-        (data_dir, db)
+fn execute(command: cli::Command) -> Result<(), Box<dyn std::error::Error>> {
+    match command {
+        cli::Command::Run { db } => {
+            let path = match db {
+                Some(path) => path,
+                None => directories::ProjectDirs::from("io", "terse", "Terse")
+                    .ok_or("cannot resolve user data directory")?
+                    .data_dir()
+                    .join("workspace.sqlite"),
+            };
+            app::App::run(&path)?;
+        }
+        cli::Command::Create(path) => {
+            Store::create(&path)?;
+            println!("Created workspace at {}", path.display());
+        }
+        cli::Command::Verify { path, strict } => {
+            let report = Store::verify_file(&path)?;
+            println!(
+                "Verified {} managed attachments. {} unresolved document and {} unresolved capture references.",
+                report.checked,
+                report.dangling_refs.len(),
+                report.dangling_capture_refs.len()
+            );
+            if strict && !report.is_clean() {
+                return Err("unresolved attachment references failed strict verification".into());
+            }
+        }
+        cli::Command::Copy {
+            source,
+            destination,
+        } => {
+            Store::restore_from(&source, &destination)?;
+            println!(
+                "Published a verified workspace at {}",
+                destination.display()
+            );
+        }
     }
+    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -99,20 +116,7 @@ fn main() -> ExitCode {
 
     install_panic_hook();
 
-    let cli::Command::Run { db } = cli::parse();
-
-    let (data_dir, db_path) = resolve_workspace(db.as_deref());
-    // Single-instance guard (wisp pattern): two windows racing autosave over
-    // one SQLite file would silently lose edits; refuse the second instead.
-    let _lock = match instance_lock::InstanceLock::acquire(&data_dir) {
-        Ok(lock) => lock,
-        Err(msg) => {
-            eprintln!("terse: {msg}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    match app::App::run(&db_path) {
+    match execute(cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("terse: {e}");

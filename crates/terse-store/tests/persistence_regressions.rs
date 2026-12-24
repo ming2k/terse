@@ -5,26 +5,11 @@
 //! rather than unit tests because several of them are about the *boundary*
 //! between the store and its callers — exactly where the original bugs lived.
 
-use std::path::PathBuf;
-
 use terse_editor::DocId;
 use terse_store::{CaptureIntent, SaveOutcome, Store, StoreError};
 
-fn tmpdir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "terse-regress-{tag}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
 fn note(store: &Store, body: &str) -> DocId {
-    let id = store.create_document("").unwrap();
+    let id = store.create_document().unwrap();
     let mut doc = store.load_document(id).unwrap().unwrap();
     doc.blocks[0].text = body.into();
     doc.revision += 1;
@@ -41,8 +26,8 @@ fn note(store: &Store, body: &str) -> DocId {
 /// the user experiences as every note disappearing.
 #[test]
 fn a_read_only_workspace_opens_and_reports_read_only_on_write() {
-    let dir = tmpdir("readonly");
-    let path = dir.join("workspace.sqlite");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workspace.sqlite");
     {
         let store = Store::open(&path).unwrap();
         note(&store, "irreplaceable");
@@ -53,11 +38,10 @@ fn a_read_only_workspace_opens_and_reports_read_only_on_write() {
             .unwrap();
     }
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
-    }
+    let original = path.metadata().unwrap().permissions();
+    let mut readonly = original.clone();
+    readonly.set_readonly(true);
+    std::fs::set_permissions(&path, readonly).unwrap();
 
     let store = Store::open(&path).expect("a read-only file must still open");
     // Reading works…
@@ -65,7 +49,10 @@ fn a_read_only_workspace_opens_and_reports_read_only_on_write() {
     // …and the health check either passes or reports "cannot check", never
     // "corrupt", because that is the answer that would move data aside.
     match store.health() {
-        Ok(h) => assert!(!matches!(h, terse_store::Health::Damaged(_)), "a read-only file is not corrupt"),
+        Ok(h) => assert!(
+            !matches!(h, terse_store::Health::Damaged(_)),
+            "a read-only file is not corrupt"
+        ),
         Err(e) => assert!(!e.is_corruption(), "must not claim corruption: {e}"),
     }
     // A write fails with a typed reason.
@@ -79,38 +66,35 @@ fn a_read_only_workspace_opens_and_reports_read_only_on_write() {
     }
     drop(store);
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-    }
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::set_permissions(&path, original).unwrap();
+    let reopened = Store::open_existing(&path).unwrap();
+    assert_eq!(
+        reopened.load_document(id).unwrap().unwrap().body_text(),
+        "irreplaceable"
+    );
 }
 
-/// A file that is not a database at all *is* the one case that justifies moving
-/// it aside — and the error says so.
+/// Unrecognised input must be reported without replacing the file.
 #[test]
 fn a_non_database_file_is_reported_as_unavailable() {
-    let dir = tmpdir("notadb");
-    let path = dir.join("workspace.sqlite");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workspace.sqlite");
     std::fs::write(&path, b"this is definitely not sqlite").unwrap();
-    let err = Store::open(&path).unwrap_err();
-    assert!(
-        !err.is_corruption() || matches!(err, StoreError::Corrupt(_)),
-        "got {err}"
-    );
     assert!(matches!(
-        err,
-        StoreError::Unavailable(_) | StoreError::Corrupt(_)
+        Store::open(&path),
+        Err(StoreError::Unavailable(_))
     ));
-    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        b"this is definitely not sqlite"
+    );
 }
 
 /// A workspace written by a newer build must be refused, intact and unmoved.
 #[test]
 fn a_newer_schema_is_refused_without_touching_the_file() {
-    let dir = tmpdir("newer");
-    let path = dir.join("workspace.sqlite");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workspace.sqlite");
     {
         let store = Store::open(&path).unwrap();
         note(&store, "future content");
@@ -133,7 +117,6 @@ fn a_newer_schema_is_refused_without_touching_the_file() {
     }
     // The bytes are untouched: refusing is not a reason to rewrite anything.
     assert_eq!(std::fs::read(&path).unwrap(), before);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ---------------------------------------------------------------------------
@@ -202,14 +185,24 @@ fn a_stale_buffer_cannot_overwrite_newer_content() {
 
     window_a.blocks[0].text = "written by A".into();
     window_a.revision += 1;
-    assert_eq!(store.save_document(&window_a).unwrap(), SaveOutcome::Saved);
+    assert_eq!(
+        store.save_document(&window_a).unwrap(),
+        SaveOutcome::Saved { version: 2 }
+    );
 
     // B never saw A's save, so its revision is now stale.
     window_b.blocks[0].text = "written by B".into();
     window_b.revision += 1;
+    for _ in 0..3 {
+        assert!(matches!(
+            store.save_document(&window_b),
+            Err(StoreError::Conflict(_))
+        ));
+        window_b.revision += 1;
+    }
     assert_eq!(
-        store.save_document(&window_b).unwrap(),
-        SaveOutcome::Unchanged
+        store.save_document(&window_a).unwrap(),
+        SaveOutcome::Unchanged { version: 2 }
     );
 
     assert_eq!(
@@ -234,7 +227,13 @@ fn capture_lifecycle_drives_visibility() {
     store
         .set_capture_status(id, terse_store::CaptureStatus::Archived)
         .unwrap();
+    store.reindex().unwrap();
     assert!(store.search("fragmentword").unwrap().is_empty());
+    let count: i64 = store
+        .conn()
+        .query_row("SELECT count(*) FROM captures_fts", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
 
     store
         .set_capture_status(id, terse_store::CaptureStatus::Inbox)
@@ -252,6 +251,9 @@ fn promotion_moves_the_text_from_capture_to_note() {
         .unwrap();
     let doc = store.capture_to_document(id).unwrap();
 
+    store.reindex().unwrap();
+    assert_eq!(store.capture_to_document(id).unwrap(), doc);
+    assert_eq!(store.list_documents().unwrap().len(), 1);
     let hits = store.search("promotedword").unwrap();
     assert_eq!(hits.len(), 1, "hits: {hits:?}");
     assert_eq!(hits[0].kind, terse_store::SearchKind::Document);
@@ -308,7 +310,15 @@ fn chinese_and_japanese_substrings_are_searchable() {
     note(&store, "持久化设计是本地优先架构的核心");
     note(&store, "データベースの設計について");
 
-    for query in ["持久化", "设计", "本地优先", "架构", "核心", "データベース", "設計"] {
+    for query in [
+        "持久化",
+        "设计",
+        "本地优先",
+        "架构",
+        "核心",
+        "データベース",
+        "設計",
+    ] {
         assert_eq!(store.search(query).unwrap().len(), 1, "query {query:?}");
     }
 }
@@ -323,13 +333,13 @@ fn partial_terms_match_while_typing() {
 }
 
 // ---------------------------------------------------------------------------
-// Titles are derived from source (ADR-0030)
+// Titles are derived from source (ADR-0004)
 // ---------------------------------------------------------------------------
 
 #[test]
 fn titles_strip_structure_and_follow_edits() {
     let store = Store::open_memory().unwrap();
-    let id = store.create_document("Untitled").unwrap();
+    let id = store.create_document().unwrap();
 
     let mut doc = store.load_document(id).unwrap().unwrap();
     doc.blocks[0].text = "## Real heading".into();

@@ -246,7 +246,10 @@ mod tests {
             ObjectStatus::Applied,
             ObjectStatus::NeedsRepair,
         ] {
-            assert_eq!(decode_object_status(object_status(&status).to_string()), status);
+            assert_eq!(
+                decode_object_status(object_status(&status).to_string()),
+                status
+            );
         }
         for rel in [
             RelationType::IsA,
