@@ -91,7 +91,7 @@ off-site availability require separate operational validation.
 
 ## Verification
 
-See the [release checks and recovery drill](../dev/persistence-guardrails.md),
+See the [release checks and recovery drill](../dev/standards/persistence-guardrails.md),
 [document model](../../crates/terse-store/tests/document_lifecycle.rs),
 [collection tests](../../crates/terse-store/tests/blob_persistence.rs),
 [file protections](../../crates/terse-store/tests/workspace_lifecycle.rs) and

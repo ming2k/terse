@@ -1,6 +1,6 @@
-//! Terse desktop client — the `optics-app` application shell.
+//! Terse desktop client — the `portico-app` application shell.
 //!
-//! The notes sidebar and editor viewport share one Optics frame.
+//! The notes sidebar and editor viewport share one Portico frame.
 
 mod app;
 mod chrome;
@@ -10,6 +10,7 @@ mod icons;
 mod image_cache;
 mod media;
 mod preferences;
+mod theme;
 mod workspace;
 
 use std::path::PathBuf;
@@ -91,6 +92,16 @@ fn execute(command: cli::Command) -> Result<(), Box<dyn std::error::Error>> {
             if strict && !report.is_clean() {
                 return Err("unresolved attachment references failed strict verification".into());
             }
+        }
+        cli::Command::ReindexCopy {
+            source,
+            destination,
+        } => {
+            Store::reindex_copy(&source, &destination)?;
+            println!(
+                "Rebuilt titles and search in a verified copy at {}",
+                destination.display()
+            );
         }
         cli::Command::Copy {
             source,

@@ -472,3 +472,90 @@ fn recovery_bundle_files_are_write_once_even_for_the_same_workspace() {
         assert_eq!(fs::read(path).unwrap(), b"recover me");
     }
 }
+
+#[test]
+fn reindex_copy_rejects_non_search_damage_and_reserved_destinations() {
+    let work = tempdir().unwrap();
+    let output = tempdir().unwrap();
+    let db = work.path().join("live.sqlite");
+    let clean = work.path().join("clean.sqlite");
+    let store = Store::create(&db).unwrap();
+    let note = store.create_document().unwrap();
+    let asset = store.put_blob(b"bytes", "image/png", None).unwrap().hash;
+    let mut doc = store.load_document(note).unwrap().unwrap();
+    doc.blocks[0].text = format!("![image]({})", asset.uri());
+    store.save_document(&doc).unwrap();
+    store.backup_to(&clean).unwrap();
+    let dst = output.path().join("unused.sqlite");
+
+    // A stale title must never mask a different verification failure. Use a
+    // fresh synthetic image each time, including a relation violation with
+    // otherwise valid rows and a damaged attachment reference projection.
+    for (n, sql) in [
+        "UPDATE meta SET value='6' WHERE key='schema_version'",
+        "UPDATE meta SET value='9999' WHERE key='schema_version'",
+        "DELETE FROM blocks",
+        "UPDATE documents SET next_block_id=1",
+        "PRAGMA foreign_keys=OFF; UPDATE blocks SET document_id=99",
+        "UPDATE blob_payloads SET data=x'01'",
+        "DELETE FROM document_blobs",
+        "CREATE TRIGGER alter_source AFTER UPDATE ON documents BEGIN DELETE FROM blocks; END",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let src = work.path().join(format!("damaged-{n}.sqlite"));
+        fs::copy(&clean, &src).unwrap();
+        {
+            let conn = Connection::open(&src).unwrap();
+            conn.execute("UPDATE documents SET title='old'", [])
+                .unwrap();
+            conn.execute_batch(sql).unwrap();
+        }
+        let before = fs::read(&src).unwrap();
+        assert!(Store::reindex_copy(&src, &dst).is_err(), "{sql}");
+        assert_eq!(fs::read_dir(output.path()).unwrap().count(), 0, "{sql}");
+        assert_eq!(fs::read(&src).unwrap(), before);
+    }
+
+    let before = fs::read(&clean).unwrap();
+    assert!(Store::reindex_copy(&clean, &clean).is_err());
+    assert_eq!(fs::read(&clean).unwrap(), before);
+    let reserved = output.path().join("other-wal");
+    assert!(Store::reindex_copy(&clean, &reserved).is_err());
+    assert!(!reserved.exists());
+    let sidecar = output.path().join("unused.sqlite-wal");
+    fs::write(&sidecar, b"keep").unwrap();
+    assert!(Store::reindex_copy(&clean, &dst).is_err());
+    assert_eq!(fs::read(sidecar).unwrap(), b"keep");
+    assert!(!dst.exists());
+}
+
+#[test]
+fn reindex_copy_includes_committed_wal_and_restores_search_membership() {
+    let work = tempdir().unwrap();
+    let db = work.path().join("live.sqlite");
+    let dst = work.path().join("reindexed.sqlite");
+    let store = Store::create(&db).unwrap();
+    let note = store.create_document().unwrap();
+    let mut doc = store.load_document(note).unwrap().unwrap();
+    doc.blocks[0].text = "liveword".into();
+    let version = store.save_document(&doc).unwrap().version();
+    let captured = store
+        .add_capture("inboxword", terse_store::CaptureIntent::JustSave)
+        .unwrap();
+    store
+        .conn()
+        .execute_batch("DELETE FROM documents_fts; DELETE FROM captures_fts;")
+        .unwrap();
+    assert_eq!(store.health().unwrap(), Health::IndexNeedsRebuild);
+    Store::reindex_copy(&db, &dst).unwrap();
+    assert_eq!(store.health().unwrap(), Health::IndexNeedsRebuild);
+    assert!(Store::verify_file(&dst).unwrap().is_clean());
+    let copy = Store::open_existing(&dst).unwrap();
+    assert_eq!(copy.search_documents("liveword").unwrap()[0].id, note.0);
+    assert_eq!(copy.search("inboxword").unwrap()[0].id, captured);
+    let restored = copy.load_document(note).unwrap().unwrap();
+    assert_eq!(restored.blocks, doc.blocks);
+    assert_eq!(restored.base_version, version);
+}

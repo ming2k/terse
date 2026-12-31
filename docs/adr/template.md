@@ -1,7 +1,7 @@
 ---
 id: ADR-NNNN
 title: "Short title of the architectural decision"
-status: proposed
+status: draft
 date: YYYY-MM-DD
 scope: [app, editor, render, store, docs, dev]
 superseded_by: null
@@ -10,7 +10,7 @@ negative_knowledge: true
 
 # ADR-NNNN: Short title of the architectural decision
 
-- Status: Proposed
+- Status: Draft
 - Date: YYYY-MM-DD
 - Deciders: Terse Architecture Working Group
 - Consulted: ...

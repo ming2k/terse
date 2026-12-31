@@ -1,4 +1,4 @@
-//! The application: owns store + editor state, drives the `optics-app`
+//! The application: owns store + editor state, drives the `portico-app`
 //! lifecycle and routes input between the sidebar and the editor.
 
 use std::cell::RefCell;
@@ -6,27 +6,31 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use optics_app::{Application, Config, Frame, Input, StartHost, StopHost};
+use portico_app::{Application, Config, Frame, Input, StartHost, StopHost};
 // Only the debug build arms the developer instrument, so the mode type must not
 // be imported in release builds where the `cfg(debug_assertions)` arm is gone.
 #[cfg(debug_assertions)]
-use optics_app::DevtoolsMode;
-use optics_ui::{Color, MouseButton, Rect, Shadow, TextBuf, Theme, key, mods};
-use optics_window::PickError;
+use portico_app::DevtoolsMode;
+use portico_ui::{
+    AnnouncementPriority, CursorHint, KeyConvention, MouseButton, Rect, TextBuf, key, mods,
+};
+use portico_window::{ColorScheme, FileFilter, PickError};
 
-use terse_editor::editor::{Dir, Selection, SourceColumn};
+use terse_editor::editor::{Dir, Selection};
 use terse_editor::history::History;
-use terse_editor::span::SpanKind;
 use terse_editor::tx::{Command, Transaction};
-use terse_editor::{BlockKind, Doc, DocId, Editor};
-use terse_render::{Rgba, TextEngine};
+use terse_editor::{BlockId, Doc, DocId, Editor};
+use terse_render::TextEngine;
 use terse_store::{DocumentSummary, SearchHit, Settings, Store, ThemeMode};
 
 use crate::chrome;
-use crate::editor_view::EditorView;
+use crate::editor_view::{EditorView, VerticalGoal};
 use crate::icons::ChromeIcons;
 use crate::image_cache::ImageCache;
 use crate::media;
+
+mod clipboard;
+mod input;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sidebar {
@@ -40,7 +44,7 @@ pub enum Sidebar {
 /// The edit buffer stays authoritative until a save lands; the machine is
 /// built so a failed save can never silently drop edits:
 ///
-/// - `Saved` → `Modified` on any edit ([`App::mark_dirty`]).
+/// - `Saved` → `Modified` on any edit ([`OpenDocument::mark_dirty`]).
 /// - `Modified` → `Saving` once the buffer has been idle for
 ///   [`AUTOSAVE_DELAY`], after [`MAX_DIRTY_AGE`], on Ctrl+S, or on a flush.
 /// - `Error` → `Saving` when retried: [`SAVE_RETRY_DELAY`] after the last
@@ -74,8 +78,126 @@ enum Pending {
     },
 }
 
-/// The whole application state. Held in an `Rc<RefCell<>>` because `optics-app`
+/// The whole application state. Held in an `Rc<RefCell<>>` because `portico-app`
 /// takes the build and record closures separately.
+/// Which list a sidebar row context menu targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoteMenuKind {
+    Active,
+    Trashed,
+}
+
+/// Active note-list or trash-list context menu, anchored at the right-click cursor position.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NoteContextMenu {
+    pub doc_id: DocId,
+    pub kind: NoteMenuKind,
+    pub anchor: Rect,
+    /// Set on the frame a right-click opens/moves the menu so the top-level
+    /// menu site refreshes the transient slot in its own ID scope.
+    pub open_requested: bool,
+}
+
+/// A destructive permanent-deletion action awaiting confirmation in the modal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfirmDelete {
+    Note(DocId),
+    EmptyTrash,
+}
+
+/// All state bound to the currently open document.
+///
+/// Grouping the editor buffer, undo history, save lifecycle, layout view, and
+/// pointer/IME interaction state into one optional struct makes "no note open"
+/// a first-class state by construction: closing or trashing the last note drops
+/// every transient field at once, and `editor.doc().id` is the single authority
+/// for which document is open.
+pub struct OpenDocument {
+    pub editor: Editor,
+    history: History,
+    note_counts: Option<(usize, usize)>,
+    pub save_state: SaveState,
+    dirty_since: Option<Instant>,
+    last_edit_at: Option<Instant>,
+    last_save_attempt: Option<Instant>,
+    pub view: EditorView,
+    /// [`App::schedule_viewport_images`] scans blob references once per revision.
+    last_blob_scan: Option<u64>,
+    /// Left-button drag anchor while a selection drag is in flight.
+    drag_anchor: Option<terse_editor::editor::Position>,
+    /// True while dragging the custom editor scrollbar thumb.
+    dragging_scrollbar: bool,
+    /// Last left-press (time, position) for double/triple-click detection.
+    last_click: Option<(Instant, terse_editor::editor::Position)>,
+    /// 1 = single, 2 = word, 3 = block.
+    click_count: u8,
+    /// Goal column for vertical caret motion (kept across consecutive
+    /// up/down presses, cleared by any other interaction).
+    goal_column: Option<VerticalGoal>,
+}
+
+impl OpenDocument {
+    fn new(doc: Doc) -> Self {
+        Self {
+            editor: Editor::new(doc),
+            history: History::new(),
+            note_counts: None,
+            save_state: SaveState::Saved,
+            dirty_since: None,
+            last_edit_at: None,
+            last_save_attempt: None,
+            view: EditorView::new(),
+            last_blob_scan: None,
+            drag_anchor: None,
+            dragging_scrollbar: false,
+            last_click: None,
+            click_count: 0,
+            goal_column: None,
+        }
+    }
+
+    pub fn id(&self) -> DocId {
+        self.editor.doc().id
+    }
+
+    /// Every committed change, including replay, invalidates the same view state.
+    fn mark_dirty(&mut self) {
+        self.view.invalidate_layout();
+        self.goal_column = None;
+        self.note_counts = None;
+        let now = Instant::now();
+        self.dirty_since.get_or_insert(now);
+        self.last_edit_at = Some(now);
+        // More input during a failed save must not bypass the retry backoff.
+        if self.save_state != SaveState::Error {
+            self.save_state = SaveState::Modified;
+        }
+    }
+
+    fn autosave_remaining(&self) -> Option<Duration> {
+        autosave_delay(
+            self.save_state,
+            self.last_edit_at.map(|t| t.elapsed()),
+            self.dirty_since.map(|t| t.elapsed()),
+            self.last_save_attempt.map(|t| t.elapsed()),
+        )
+    }
+
+    /// Recount only after a document change, never on caret or wheel frames.
+    fn note_counts(&mut self) -> (usize, usize) {
+        let blocks = &self.editor.doc().blocks;
+        *self.note_counts.get_or_insert_with(|| {
+            let words = blocks
+                .iter()
+                .map(|b| b.text.split_whitespace().count())
+                .sum();
+            let chars = blocks.iter().map(|b| b.text.chars().count()).sum::<usize>()
+                + blocks.len().saturating_sub(1);
+            (words, chars)
+        })
+    }
+}
+
 pub struct App {
     pub settings_open: bool,
     pub sidebar: Sidebar,
@@ -83,38 +205,41 @@ pub struct App {
 
     /// Whether the Editor's notes list panel is expanded (`Ctrl+\` toggles).
     pub sidebar_open: bool,
+    /// User-resized width of the notes sidebar (logical px), driven by `split_handle`.
+    pub sidebar_width: f32,
+    /// Whether the command palette overlay (`Ctrl+K`) is open.
+    pub palette_open: bool,
+    /// Persistent filter query for the command palette.
+    pub palette_query: TextBuf,
 
     /// Resolved dark flag for this session: the persisted theme mode
     /// resolved against the system preference. Kept as a plain
     /// bool because every paint site only ever asks "dark or light".
     pub dark: bool,
+    /// Last OS dark preference observed via `Application::prefers_dark()`, so
+    /// live desktop theme transitions update `dark` when `ThemeMode::Auto`.
+    last_os_dark: Option<bool>,
     /// Persisted user preferences (theme mode, font size). Mutated via
     /// [`App::set_settings`], which re-resolves [`App::dark`] and writes
     /// through to the store's `settings` table.
     pub settings: Settings,
 
     // Document / editor
-    pub editor: Editor,
-    history: History,
-    note_counts: Option<(usize, usize)>,
-    pub current_doc_id: Option<DocId>,
+    /// Currently open document session, or `None` when the workspace has no
+    /// open note.
+    pub open: Option<OpenDocument>,
     pub docs: Vec<DocumentSummary>,
-    pub save_state: SaveState,
-    dirty_since: Option<Instant>,
-    last_edit_at: Option<Instant>,
-    last_save_attempt: Option<Instant>,
 
     // Search
     pub search_buf: TextBuf,
     pub search_hits: Vec<SearchHit>,
     pub search_focused: bool,
     pub focus_search: bool,
-    /// Non-owning context handle provided by StartHost, released in StopHost.
-    pub ui: Option<optics_ui::Ui>,
 
     pub trashed: Vec<DocumentSummary>,
-    /// A destructive "delete forever" awaiting confirmation in the modal.
-    pub confirm_delete: Option<DocId>,
+    /// A destructive permanent deletion awaiting confirmation in the modal.
+    pub confirm_delete: Option<ConfirmDelete>,
+    pub note_menu: Option<NoteContextMenu>,
 
     // Renderer (created in StartHost, released in StopHost)
     engine: Option<TextEngine>,
@@ -123,13 +248,9 @@ pub struct App {
     gfx_device: Option<optics_gfx::Device>,
     /// Asynchronous off-thread image decoder and bounded GPU texture cache.
     pub image_cache: ImageCache,
-    /// `(doc_id, revision)` of the last document blob-reference scan so
-    /// [`App::pump_images`] avoids rescanning unchanged documents every frame.
-    last_blob_scan: Option<(Option<DocId>, u64)>,
-    /// Chrome glyphs registered on the window's `optics-ui` context in
+    /// Chrome glyphs registered on the window's `portico-ui` context in
     /// `StartHost` (Optics ADR-0174: icons are per-context, not process-global).
     pub icons: ChromeIcons,
-    pub editor_view: EditorView,
     /// Cached immutable display list for the embedded editor viewport (Optics ADR-0181).
     pub cached_editor_dl: Option<optics_gfx::DisplayList>,
     /// Monotonic revision passed to `Frame::viewport` for localized damage tracking.
@@ -138,32 +259,20 @@ pub struct App {
     editor_dl_signature: Option<u64>,
     /// Last solved viewport rect in logical UI coordinates (from `Response::rect`).
     pub editor_rect: Rect,
+    /// Dynamic cursor hint for the editor viewport (pointer over checkboxes,
+    /// scrollbar, and Ctrl/Cmd+link; text otherwise).
+    pub editor_cursor: CursorHint,
 
     // Autosave + pending IO
     pending: Pending,
+    pending_paste: Option<clipboard::Paste>,
     pub notice: Option<String>,
     notice_at: Option<Instant>,
+    pending_announcement: Option<(String, AnnouncementPriority)>,
 
     // Display + pointer (mirrored from input each frame)
     pub display_size: (f32, f32),
     pub cursor: (f32, f32),
-
-    // Editor pointer/keyboard interaction state
-    /// Left-button drag anchor while a selection drag is in flight.
-    drag_anchor: Option<terse_editor::editor::Position>,
-    /// Last left-press (time, position) for double/triple-click detection.
-    last_click: Option<(Instant, terse_editor::editor::Position)>,
-    /// 1 = single, 2 = word, 3 = block.
-    click_count: u8,
-    /// Goal column for vertical caret motion (kept across consecutive
-    /// up/down presses, cleared by any other interaction).
-    goal_column: Option<SourceColumn>,
-    /// Set when Ctrl+V asked the host for clipboard text; the build closure
-    /// drains the paste queue only while a request we made is outstanding
-    /// (with a timeout), so a payload meant for a UI text widget is never
-    /// stolen, and a payload arriving on a later frame (Win32/Cocoa) still
-    /// lands.
-    paste_requested_at: Option<Instant>,
 }
 
 const AUTOSAVE_DELAY: Duration = Duration::from_millis(800);
@@ -189,76 +298,75 @@ impl App {
         // workspace, resolved against the system preference; unknown or
         // missing values already fell back to defaults in the loader.
         let settings = store.load_settings()?;
-        let dark = settings
-            .theme_mode
-            .resolve(Some(optics_window::system_prefers_dark()));
-        // Note creation and note browsing are first-class citizens:
-        // Default startup screen is the note editor. If a note exists, load the latest;
-        // if none exist, initialize a fresh note ready for immediate writing.
-        let id = match docs.first() {
-            Some(first) => first.id,
-            None => store.create_document()?,
+        let dark = settings.theme_mode.resolve(system_dark());
+        // Startup never mutates the store: if active notes exist, load the
+        // newest; if the workspace is empty, open in the empty state.
+        let open = match docs.first() {
+            Some(first) => {
+                let doc = store
+                    .load_active_document(first.id)?
+                    .ok_or(terse_store::StoreError::NotFound)?;
+                Some(OpenDocument::new(doc))
+            }
+            None => None,
         };
-        let doc = store
-            .load_active_document(id)?
-            .ok_or(terse_store::StoreError::NotFound)?;
-        let editor = Editor::new(doc);
-        let current_doc_id = Some(id);
         let notice = recovery_notice(&recovery_dirs(&store));
-        let docs = store.list_documents()?;
         let trashed = store.list_trashed()?;
         Ok(Self {
             store,
 
             sidebar_open: settings.open_sidebar,
+            sidebar_width: chrome::PANEL_W,
+            palette_open: false,
+            palette_query: TextBuf::new(128, ""),
             settings_open: false,
             sidebar: Sidebar::Notes,
             dark,
+            last_os_dark: None,
             settings,
-            editor,
-            history: History::new(),
-            note_counts: None,
-            current_doc_id,
+            open,
             docs,
-            save_state: SaveState::Saved,
-            dirty_since: None,
-            last_edit_at: None,
-            last_save_attempt: None,
 
             search_buf: TextBuf::new(128, ""),
             search_hits: Vec::new(),
             search_focused: false,
             focus_search: false,
-            ui: None,
             trashed,
             confirm_delete: None,
+            note_menu: None,
 
             engine: None,
             gfx_device: None,
             image_cache: ImageCache::new(),
-            last_blob_scan: None,
             icons: ChromeIcons::default(),
-            editor_view: EditorView::new(),
             cached_editor_dl: None,
             editor_dl_revision: 0,
             editor_dl_signature: None,
             editor_rect: Rect::ZERO,
+            editor_cursor: CursorHint::Text,
             pending: Pending::None,
+            pending_paste: None,
+            pending_announcement: notice
+                .as_ref()
+                .map(|m| (m.clone(), AnnouncementPriority::Polite)),
             notice,
             notice_at: None,
             // Matches the configured window size in `run`; corrected from
             // real input on the first frame.
             display_size: (1080.0, 720.0),
             cursor: (0.0, 0.0),
-            drag_anchor: None,
-            last_click: None,
-            click_count: 0,
-            goal_column: None,
-            paste_requested_at: None,
         })
     }
 
-    /// Entry point: open the store, seed state, and run the optics-app loop.
+    pub fn current_doc_id(&self) -> Option<DocId> {
+        self.open.as_ref().map(OpenDocument::id)
+    }
+
+    pub fn save_state(&self) -> Option<SaveState> {
+        self.open.as_ref().map(|d| d.save_state)
+    }
+
+    /// Entry point: open the store, seed state, and run the portico-app loop.
     pub fn run(db_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
         let opened = crate::workspace::open(db_path)?;
         let mut state = App::new(opened.store)?;
@@ -273,24 +381,19 @@ impl App {
         // Keep the worker alive until the final editor flush. Closing the
         // window must not delay that flush behind a long-running snapshot.
         let backups = opened.backups.map(Rc::new);
-        let dark = app.borrow().dark;
 
-        let mut config = Config::new("Terse")?
-            .app_id("io.terse.Terse")?
+        let config = Config::new("Terse")?
+            .app_id("com.hihusky.terse")?
             .size(1080, 720);
-        if dark {
-            config = config.force_dark();
-        }
         #[cfg(debug_assertions)]
-        {
-            config = config.devtools(DevtoolsMode::On);
-        }
+        let config = config.devtools(DevtoolsMode::On);
 
         let build = {
             let app = Rc::clone(&app);
             let backups = backups.clone();
             move |frame: &mut Frame, input: &Input| {
                 let mut app = app.borrow_mut();
+                app.sync_system_theme();
                 if let Some(message) = backups
                     .as_deref()
                     .and_then(crate::workspace::BackupWorker::take_notice)
@@ -299,66 +402,70 @@ impl App {
                 }
                 app.consume_input(frame, input);
                 app.apply_pending();
-                app.pump_images();
+                app.poll_image_uploads();
                 app.maybe_autosave();
                 app.expire_notice();
 
                 // Clipboard + IME plumbing for the custom editor surface
-                // (it renders no optics-ui text widgets, so it drains the paste
+                // (it renders no portico-ui text widgets, so it drains the paste
                 // queue itself, publishes its surrounding-text context so
                 // Wayland text-input-v3 activates, and reports its caret rect).
-                if !app.settings_open && !app.search_focused && app.confirm_delete.is_none() {
-                    if let Some(t) = app.paste_requested_at {
-                        if t.elapsed() > Duration::from_secs(2) {
-                            app.paste_requested_at = None;
-                        } else if let Some(text) = frame.take_paste() {
-                            app.paste_requested_at = None;
-                            app.handle_pasted_text(text);
-                        }
-                    }
-                }
+                app.poll_paste(frame);
 
                 // Build unified scene graph (chrome + embedded editor viewport).
                 chrome::build(frame, &mut app);
-                if !app.settings_open && !app.search_focused && app.confirm_delete.is_none() {
-                    let caret = app.editor.caret();
-                    let surrounding = app
-                        .editor
-                        .doc()
-                        .get(caret.block)
-                        .map(|b| b.text.as_str())
-                        .unwrap_or("");
-                    let cursor_byte = caret.offset.min(surrounding.len()) as u32;
-                    frame.set_text_context(surrounding, cursor_byte, true);
-                    if let Some((x, y, w, h)) = app.editor_view.caret_rect() {
-                        let origin = app.editor_rect;
-                        frame.set_caret_rect(Rect {
-                            x: x + origin.x,
-                            y: y + origin.y,
-                            w,
-                            h,
-                        });
+                // Schedule image decodes AFTER layout and caret auto-scroll so
+                // newly scrolled-into-view or pasted images load immediately on
+                // the true viewport window.
+                app.schedule_viewport_images();
+                if app.editor_owns_input() && !frame.has_open_overlay() {
+                    if let Some(open) = app.open.as_ref() {
+                        let caret = open.editor.caret();
+                        let surrounding = open
+                            .editor
+                            .doc()
+                            .get(caret.block)
+                            .map(|b| b.text.as_str())
+                            .unwrap_or("");
+                        let cursor_byte = caret.offset.min(surrounding.len()) as u32;
+                        frame.set_text_context(surrounding, cursor_byte, true);
+                        if let Some((x, y, w, h)) = open.view.caret_rect() {
+                            let origin = app.editor_rect;
+                            frame.set_caret_rect(Rect {
+                                x: x + origin.x,
+                                y: y + origin.y,
+                                w,
+                                h,
+                            });
+                        }
                     }
                 }
 
                 // Demand-driven one-shot wakeup (Optics ADR-0178): keep idle
                 // CPU at 0% while still hitting exact caret blink, autosave,
-                // and notice expiry deadlines.
-                if let Some(delay_ms) = app.next_wake_ms(frame.has_open_overlay()) {
-                    optics_window::schedule_wake_ms(delay_ms);
+                // and notice expiry deadlines. Skip blink wakes while the
+                // compositor marks the window suspended (Optics v0.0.127).
+                let pause_blink =
+                    frame.has_open_overlay() || portico_window::window_state().suspended;
+                if let Some(delay_ms) = app.next_wake_ms(pause_blink) {
+                    portico_window::schedule_wake_ms(delay_ms);
                 }
             }
         };
 
         let start = {
             let app = Rc::clone(&app);
-            move |host: StartHost| -> bool {
+            move |mut host: StartHost| -> bool {
                 let mut app = app.borrow_mut();
                 let device = host.optics_gfx_device();
-                match TextEngine::new(&device) {
+                match TextEngine::new(device) {
                     Ok(e) => {
                         app.engine = Some(e);
-                        app.gfx_device = Some(device);
+                        // SAFETY: the window owns this device through on_stop.
+                        // The non-owning upload handle stays private to App and
+                        // is cleared in on_stop before the device is destroyed.
+                        app.gfx_device =
+                            Some(unsafe { optics_gfx::Device::borrow_raw(device.as_raw()) });
                     }
                     Err(e) => {
                         log::error!("text engine init failed: {e}");
@@ -368,8 +475,7 @@ impl App {
                 // Chrome glyphs are registered on the ui context window owns;
                 // the generational ids stay valid until the context is torn
                 // down (Optics ADR-0174).
-                app.icons = ChromeIcons::register(&mut host.ui());
-                app.ui = Some(host.ui());
+                app.icons = ChromeIcons::register(host.ui());
                 true
             }
         };
@@ -384,7 +490,6 @@ impl App {
                 app.gfx_device = None;
                 app.engine = None;
                 app.icons = ChromeIcons::default();
-                app.ui = None;
             }
         };
 
@@ -392,7 +497,7 @@ impl App {
             .on_start(start)
             .on_stop(stop)
             .run(build);
-        // Optics close events cannot be vetoed. A failed final save must
+        // Portico close events cannot be vetoed. A failed final save must
         // preserve a separate copy and still fail the process exit status.
         app.borrow_mut().finish_saving()?;
         result?;
@@ -400,7 +505,7 @@ impl App {
     }
 
     // ------------------------------------------------------------------
-    // Input consumption (via safe `optics_ui::Input` read accessors).
+    // Input consumption (via safe `portico_ui::Input` read accessors).
     // ------------------------------------------------------------------
 
     /// Whether `(x, y)` falls inside the solved editor viewport bounds.
@@ -409,9 +514,24 @@ impl App {
         r.w > 0.0 && r.h > 0.0 && x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
     }
 
+    // The search shortcut transfers ownership before the next chrome build
+    // reports the new widget focus. Keep paste, IME and blink in sync.
+    fn editor_owns_input(&self) -> bool {
+        self.open.is_some()
+            && !self.settings_open
+            && !self.search_focused
+            && !self.focus_search
+            && !self.palette_open
+            && self.confirm_delete.is_none()
+    }
+
     fn consume_input(&mut self, frame: &mut Frame, input: &Input) {
         self.display_size = input.display_size();
         self.cursor = input.cursor();
+
+        let conv = frame.key_convention();
+        let m = input.mods();
+        let primary = m & conv.shortcut_mod() != 0;
 
         // When a popup menu or modal dialog is open, all input belongs to the
         // overlay — never leak clicks or keystrokes into the underlying editor.
@@ -421,13 +541,18 @@ impl App {
             }
             return;
         }
+        if self.palette_open {
+            if primary && input.pressed_keys().any(|ev| ev.key == key::char('k')) {
+                self.palette_open = false;
+            }
+            return;
+        }
         let overlay_open = frame.has_open_overlay();
         if self.settings_open {
             if !overlay_open
-                && input.pressed_keys().any(|e| {
-                    e.key == key::ESCAPE
-                        || (e.key == b',' as i32 && input.mods() & (mods::CTRL | mods::SUPER) != 0)
-                })
+                && input
+                    .pressed_keys()
+                    .any(|e| e.key == key::ESCAPE || (primary && e.key == key::char(',')))
             {
                 self.settings_open = false;
             }
@@ -435,20 +560,35 @@ impl App {
         }
 
         // Wheel scroll over the editor viewport scrolls the document; over the
-        // notes panel the wheel belongs to `optics-ui`'s scroll widget.
-        if !overlay_open {
+        // notes panel the wheel belongs to `portico-ui`'s scroll widget.
+        if !overlay_open && self.open.is_some() {
             if self.point_in_editor(self.cursor.0, self.cursor.1) {
                 let (_, scroll_px_y) = input.scroll_pixels();
                 let (_, scroll_y) = input.scroll();
-                if scroll_px_y != 0.0 {
-                    self.editor_view.scroll_by(scroll_px_y);
-                }
-                if scroll_y != 0.0 {
-                    self.editor_view.scroll_by(scroll_y * WHEEL_LINE_PX);
+                if let Some(open) = self.open.as_mut() {
+                    if scroll_px_y != 0.0 {
+                        open.view.scroll_by(scroll_px_y);
+                    }
+                    if scroll_y != 0.0 {
+                        open.view.scroll_by(scroll_y * WHEEL_LINE_PX);
+                    }
                 }
             }
-            if self.editor_view.preedit().is_none() && input.preedit().is_none() {
-                self.consume_mouse(input);
+            let has_preedit = self
+                .open
+                .as_ref()
+                .is_some_and(|o| o.view.preedit().is_some());
+            if !has_preedit && input.preedit().is_none() {
+                self.consume_mouse(input, primary);
+                // Wayland delivers primary selection text to the same queue
+                // without an explicit request. Bind it to this user action.
+                #[cfg(target_os = "linux")]
+                if input.mouse_pressed(MouseButton::Middle)
+                    && self.point_in_editor(self.cursor.0, self.cursor.1)
+                    && self.editor_owns_input()
+                {
+                    self.expect_primary_selection();
+                }
             }
         }
 
@@ -456,42 +596,59 @@ impl App {
         if overlay_open {
             return;
         }
-        let m = input.mods();
-        let ctrl = m & (mods::CTRL | mods::SUPER) != 0;
         if self.search_focused {
             if input.preedit().is_none() && input.pressed_keys().any(|ev| ev.key == key::ESCAPE) {
                 self.sidebar = Sidebar::Notes;
-                if let Some(ui) = &mut self.ui {
-                    ui.clear_focus();
+                self.search_focused = false;
+                if self.open.is_some() {
+                    frame.focus("editor-viewport");
                 }
                 return;
             }
-            if ctrl && input.preedit().is_none() {
+            if primary && input.preedit().is_none() {
                 for ev in input.pressed_keys() {
                     self.global_shortcut(ev.key);
                 }
             }
             return;
         }
-        let was_composing = self.editor_view.preedit().is_some();
-        let text = strip_control_chars(input.text());
+        if self.open.is_none() {
+            if primary {
+                for ev in input.pressed_keys() {
+                    self.global_shortcut(ev.key);
+                }
+            }
+            return;
+        }
+
+        let was_composing = self
+            .open
+            .as_ref()
+            .is_some_and(|o| o.view.preedit().is_some());
+        let composing = was_composing || input.preedit().is_some();
+        let text = input::committed_text(input, composing);
         if !text.is_empty() {
             if was_composing {
-                self.history.break_coalesce();
+                if let Some(open) = self.open.as_mut() {
+                    open.history.break_coalesce();
+                }
             }
             self.apply_command(Command::InsertText { text });
             if was_composing {
-                self.history.break_coalesce();
+                if let Some(open) = self.open.as_mut() {
+                    open.history.break_coalesce();
+                }
             }
         }
         // IME preedit is painted by the editor view; nothing to commit here.
         let new_preedit = input.preedit().map(|(s, c)| (s.to_string(), c));
-        let composing = was_composing || new_preedit.is_some();
-        if self.editor_view.preedit() != new_preedit.as_ref() {
-            self.editor_view.set_preedit(new_preedit);
+        if let Some(open) = self.open.as_mut() {
+            if open.view.preedit() != new_preedit.as_ref() {
+                open.view.set_preedit(new_preedit);
+            }
         }
 
-        // Keys. `optics-ui` does not filter key events while an IME
+        // Keys. `portico-ui` does not filter key events while an IME
         // composition is active, so swallow them here: Return,
         // Backspace and the arrows belong to the IME's candidate
         // window. Only Escape passes through (it cancels the
@@ -503,68 +660,104 @@ impl App {
             if composing && ev.key != key::ESCAPE {
                 continue;
             }
-            self.handle_key(frame, ev.key, ctrl, shift, alt);
+            let before = self
+                .open
+                .as_ref()
+                .map(|o| (o.editor.doc().revision, o.editor.selection()));
+            self.handle_key(frame, conv, ev.key, primary, shift, alt);
+            if !self.editor_owns_input() {
+                self.cancel_paste();
+                break;
+            }
+            // A second event can move back to the same caret within a frame.
+            if let (Some((revision, sel)), Some(open)) = (before, self.open.as_mut()) {
+                let edited = revision != open.editor.doc().revision;
+                if !edited && sel != open.editor.selection() {
+                    open.history.break_coalesce();
+                }
+                if edited || sel != open.editor.selection() {
+                    self.cancel_paste();
+                }
+            }
         }
     }
 
     fn global_shortcut(&mut self, key_code: i32) -> bool {
-        if key_code == b',' as i32 {
+        if key_code == key::char(',') {
             self.settings_open = true;
             return true;
         }
-        if key_code == b'f' as i32 {
+        if key_code == key::char('f') {
             self.sidebar = Sidebar::Search;
             self.focus_search = true;
             self.sidebar_open = true;
             return true;
         }
-        if key_code == b's' as i32 {
+        if key_code == key::char('k') {
+            self.toggle_palette();
+            return true;
+        }
+        if key_code == key::char('s') {
             self.save_now();
             return true;
         }
-        // Ctrl+L toggles light/dark.
-        if key_code == b'l' as i32 {
+        // Ctrl+L / Cmd+L toggles light/dark.
+        if key_code == key::char('l') {
             self.toggle_theme();
             return true;
         }
-        // Ctrl+\ toggles the notes sidebar for focus writing.
-        if key_code == b'\\' as i32 {
+        // Ctrl+\ / Cmd+\ toggles the notes sidebar for focus writing.
+        if key_code == key::char('\\') {
             self.toggle_sidebar();
             return true;
         }
         // Ctrl+= / Ctrl+- adjusts editor body font size.
-        if key_code == b'=' as i32 || key_code == b'+' as i32 {
+        if key_code == key::char('=') || key_code == key::char('+') {
             self.adjust_font_size(1.0);
             return true;
         }
-        if key_code == b'-' as i32 {
+        if key_code == key::char('-') {
             self.adjust_font_size(-1.0);
             return true;
         }
-        if key_code == b'n' as i32 {
+        if key_code == key::char('n') {
             self.new_document();
             return true;
         }
         false
     }
-    fn handle_key(&mut self, frame: &mut Frame, key_code: i32, ctrl: bool, shift: bool, alt: bool) {
+
+    fn handle_key(
+        &mut self,
+        frame: &mut Frame,
+        conv: KeyConvention,
+        key_code: i32,
+        primary: bool,
+        shift: bool,
+        alt: bool,
+    ) {
         // Vertical motion keeps a goal column; anything else resets it.
         if key_code != key::UP && key_code != key::DOWN {
-            self.goal_column = None;
+            if let Some(open) = self.open.as_mut() {
+                open.goal_column = None;
+            }
         }
 
-        if ctrl && self.global_shortcut(key_code) {
+        if primary && self.global_shortcut(key_code) {
             return;
         }
-        let word_mod = if cfg!(target_os = "macos") {
-            alt || ctrl
+        if self.open.is_none() {
+            return;
+        }
+        let word_mod = if conv == KeyConvention::Mac {
+            alt
         } else {
-            ctrl
+            primary
         };
         // Ctrl+Z undo; Ctrl+Shift+Z or Ctrl+Y redo. The shift case must be
-        // decided inside the `z` arm: testing `ctrl && key == z` alone
+        // decided inside the `z` arm: testing `primary && key == z` alone
         // first would swallow Ctrl+Shift+Z and undo instead of redo.
-        if ctrl && key_code == b'z' as i32 {
+        if primary && key_code == key::char('z') {
             if shift {
                 self.redo();
             } else {
@@ -572,140 +765,87 @@ impl App {
             }
             return;
         }
-        if ctrl && key_code == b'y' as i32 {
+        if primary && key_code == key::char('y') {
             self.redo();
             return;
         }
-        if ctrl && key_code == b'b' as i32 {
-            self.apply_command(Command::ToggleMark {
-                kind: SpanKind::Bold,
-            });
+        if let Some(command) = input::edit_command(
+            key_code,
+            primary,
+            shift,
+            word_mod,
+            self.settings.continue_markers,
+        ) {
+            self.apply_command(command);
             return;
         }
-        if ctrl && key_code == b'i' as i32 {
-            self.apply_command(Command::ToggleMark {
-                kind: SpanKind::Italic,
-            });
-            return;
-        }
-        if ctrl && key_code == b'a' as i32 {
+        if primary && key_code == key::char('a') {
             self.move_home_end(true, true, false);
             self.move_home_end(false, true, true);
             return;
         }
-        if ctrl && key_code == b'c' as i32 {
+        if primary && key_code == key::char('c') {
             self.copy_selection(frame, false);
             return;
         }
-        if ctrl && key_code == b'x' as i32 {
+        if primary && key_code == key::char('x') {
             self.copy_selection(frame, true);
             return;
         }
-        if ctrl && key_code == b'v' as i32 {
-            if let Some(bytes) = media::read_clipboard_image() {
-                self.paste_image_bytes(&bytes, "image");
-                return;
-            }
-            frame.request_paste();
-            self.paste_requested_at = Some(Instant::now());
+        if primary && key_code == key::char('v') {
+            self.request_paste(frame);
             return;
         }
-        if ctrl && key_code == b'e' as i32 {
-            // toggle code style on the focused block (paragraph <-> code)
-            let is_code = self
-                .editor
-                .doc()
-                .get(self.editor.caret().block)
-                .is_some_and(|b| b.kind() == BlockKind::Code);
-            let kind = if is_code {
-                BlockKind::Paragraph
-            } else {
-                BlockKind::Code
-            };
-            self.apply_command(Command::SetBlockKind { kind });
-            return;
-        }
-        if ctrl && key_code == b'm' as i32 {
-            if shift {
-                self.insert_image_pick();
-                return;
-            }
-            // toggle display math on the focused block (paragraph <-> math)
-            let is_math = matches!(
-                self.editor
-                    .doc()
-                    .get(self.editor.caret().block)
-                    .map(|b| b.kind()),
-                Some(BlockKind::Math)
-            );
-            let kind = if is_math {
-                BlockKind::Paragraph
-            } else {
-                BlockKind::Math
-            };
-            self.apply_command(Command::SetBlockKind { kind });
+        if primary && shift && key_code == key::char('m') {
+            self.insert_image_pick();
             return;
         }
 
         match key_code {
-            key::TAB => self.apply_command(Command::Indent { out: !shift }),
-            key::RETURN => {
-                if shift {
-                    self.apply_command(Command::InsertText {
-                        text: "\n".to_string(),
-                    });
-                } else {
-                    self.apply_command(Command::SplitBlock {
-                        continue_markers: self.settings.continue_markers,
-                    });
-                }
-            }
-            key::BACKSPACE => {
-                if word_mod {
-                    self.apply_command(Command::BackspaceWord);
-                } else {
-                    self.apply_command(Command::Backspace);
-                }
-            }
-            key::DELETE => {
-                if word_mod {
-                    self.apply_command(Command::DeleteWord);
-                } else {
-                    self.apply_command(Command::Delete);
-                }
-            }
             key::LEFT => self.move_focus(Dir::Left, shift, word_mod),
             key::RIGHT => self.move_focus(Dir::Right, shift, word_mod),
             key::UP => self.move_vertical(true, shift),
             key::DOWN => self.move_vertical(false, shift),
-            key::HOME => self.move_home_end(true, ctrl, shift),
-            key::END => self.move_home_end(false, ctrl, shift),
-            key::ESCAPE => self.editor_view.set_preedit(None),
+            key::HOME => self.move_home_end(true, primary, shift),
+            key::END => self.move_home_end(false, primary, shift),
+            key::ESCAPE => {
+                if let Some(open) = self.open.as_mut() {
+                    open.view.set_preedit(None);
+                }
+            }
             _ => {}
         }
     }
 
     /// Set the caret, or extend the selection from the existing anchor.
     fn set_caret(&mut self, pos: terse_editor::editor::Position, extend: bool) {
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
         if extend {
-            let anchor = self.editor.selection().anchor;
-            self.editor.set_selection(Selection { anchor, focus: pos });
+            let anchor = open.editor.selection().anchor;
+            open.editor.set_selection(Selection { anchor, focus: pos });
         } else {
-            self.editor.set_selection(Selection::caret(pos));
+            open.editor.set_selection(Selection::caret(pos));
         }
-        self.editor_view.reset_blink();
+        open.view.reset_blink();
     }
 
     /// The goal survives a short row and consecutive Shift+Up/Down presses.
     fn move_vertical(&mut self, up: bool, extend: bool) {
-        if let Some((pos, goal, upstream)) = self.editor_view.visual_vertical(
-            self.editor.doc(),
-            self.editor.caret(),
+        let engine = self.engine.as_ref();
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
+        if let Some((pos, goal, upstream)) = open.view.visual_vertical(
+            engine,
+            open.editor.doc(),
+            open.editor.caret(),
             up,
-            self.goal_column,
+            open.goal_column,
         ) {
-            self.editor_view.set_upstream(upstream);
-            self.goal_column = Some(goal);
+            open.view.set_upstream(upstream);
+            open.goal_column = Some(goal);
             self.set_caret(pos, extend);
         }
     }
@@ -713,17 +853,20 @@ impl App {
     /// Home/End move to the visual line's edges; with Ctrl, to the
     /// document's edges.
     fn move_home_end(&mut self, to_start: bool, doc_edge: bool, extend: bool) {
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
         if doc_edge {
-            self.editor_view.set_upstream(false);
-            self.editor.move_document_edge(to_start);
-            let focus = self.editor.caret();
+            open.view.set_upstream(false);
+            open.editor.move_document_edge(to_start);
+            let focus = open.editor.caret();
             self.set_caret(focus, extend);
             return;
         }
-        let caret = self.editor.caret();
-        match self.editor_view.visual_line_range(self.editor.doc(), caret) {
+        let caret = open.editor.caret();
+        match open.view.visual_line_range(open.editor.doc(), caret) {
             Some((lo, hi)) => {
-                self.editor_view.set_upstream(!to_start);
+                open.view.set_upstream(!to_start);
                 let off = if to_start { lo } else { hi };
                 self.set_caret(
                     terse_editor::editor::Position::new(caret.block, off),
@@ -731,153 +874,244 @@ impl App {
                 );
             }
             None => {
-                self.editor.move_line_end(to_start);
+                open.editor.move_line_end(to_start);
                 if !extend {
-                    self.editor.collapse();
+                    open.editor.collapse();
                 }
-                self.editor_view.reset_blink();
+                open.view.reset_blink();
             }
         }
     }
 
-    /// Copy the current selection to the system clipboard; with `cut`, also
-    /// delete it (as an ordinary undoable edit).
-    fn copy_selection(&mut self, frame: &mut Frame, cut: bool) {
-        let Some(text) = self.selection_text() else {
-            return;
-        };
-        frame.copy(&text);
-        if cut {
-            // Backspace with an active range is exactly "delete selection".
-            self.apply_command(Command::Backspace);
-        }
-    }
-
-    /// Plain-text extraction of the active selection across blocks.
-    fn selection_text(&self) -> Option<String> {
-        let sel = self.editor.selection();
-        if sel.is_caret() {
+    /// A native control over the last solved layout. Keep hover out of the
+    /// document display-list signature and hide it during selection and IME.
+    pub fn hovered_code_action(&self) -> Option<(BlockId, Rect)> {
+        let open = self.open.as_ref()?;
+        let (x, y) = self.cursor;
+        if !self.point_in_editor(x, y)
+            || self.palette_open
+            || self.confirm_delete.is_some()
+            || self.note_menu.is_some()
+            || open.drag_anchor.is_some()
+            || open.dragging_scrollbar
+            || open.view.preedit().is_some()
+        {
             return None;
         }
-        let doc = self.editor.doc();
-        let coverage = sel.coverage(doc);
-        let mut out = String::new();
-        let mut first = true;
-        for (i, block) in doc.blocks.iter().enumerate() {
-            let Some(range) = coverage(i, block) else {
-                continue;
-            };
-            if !first {
-                out.push('\n');
-            }
-            out.push_str(block.text.get(range.anchor.offset..range.focus.offset)?);
-            first = false;
-        }
-        Some(out)
+        let origin = self.editor_rect;
+        let (id, mut rect) =
+            open.view
+                .code_action(self.engine.as_ref()?, x - origin.x, y - origin.y)?;
+        rect.x += origin.x;
+        rect.y += origin.y;
+        Some((id, rect))
     }
 
-    /// Mouse interaction over the document canvas: click to place the caret,
-    /// drag to select, double-click for word, triple-click for block.
-    fn consume_mouse(&mut self, input: &Input) {
+    pub fn code_at_caret(&self) -> Option<BlockId> {
+        let editor = &self.open.as_ref()?.editor;
+        let id = editor.caret().block;
+        self.code_body(id).map(|_| id)
+    }
+
+    fn code_body(&self, id: BlockId) -> Option<&str> {
+        let block = self.open.as_ref()?.editor.doc().get(id)?;
+        block.shape().code_body(&block.text)
+    }
+
+    pub fn copy_code(&mut self, frame: &mut Frame, id: BlockId) {
+        if let Some(text) = self.code_body(id) {
+            frame.copy(text);
+            self.set_notice("Code copied");
+        }
+    }
+
+    /// Mouse interaction over the document canvas: clickable checkboxes,
+    /// `Ctrl/Cmd+Click` links, draggable scrollbar, click to place the caret,
+    /// drag to select (with edge auto-scroll), double-click for word,
+    /// triple-click for block.
+    fn consume_mouse(&mut self, input: &Input, primary: bool) {
         let (cx, cy) = self.cursor;
         let pressed = input.mouse_pressed(MouseButton::Left);
         let down = input.mouse_down(MouseButton::Left);
         let released = input.mouse_released(MouseButton::Left);
         let origin = self.editor_rect;
+        let lx = cx - origin.x;
+        let ly = cy - origin.y;
+
+        if self
+            .hovered_code_action()
+            .is_some_and(|(_, r)| cx >= r.x && cx < r.x + r.w && cy >= r.y && cy < r.y + r.h)
+        {
+            self.editor_cursor = CursorHint::Pointer;
+            return;
+        }
+
+        self.editor_cursor = if self.point_in_editor(cx, cy) {
+            let over_interactive = self.open.as_ref().is_some_and(|open| {
+                open.dragging_scrollbar
+                    || open.view.hit_scrollbar(lx, ly, origin.w, origin.h)
+                    || open.view.hit_checkbox(lx, ly).is_some()
+                    || (primary
+                        && self.engine.as_ref().is_some_and(|eng| {
+                            open.view.hit_link(eng, open.editor.doc(), lx, ly).is_some()
+                        }))
+            });
+            if over_interactive {
+                CursorHint::Pointer
+            } else {
+                CursorHint::Text
+            }
+        } else {
+            CursorHint::Text
+        };
 
         if pressed {
             if !self.point_in_editor(cx, cy) {
                 return;
             }
-            self.goal_column = None;
-            let Some(pos) = self.hit_at(cx - origin.x, cy - origin.y) else {
+            if let Some(open) = self.open.as_mut() {
+                open.goal_column = None;
+                open.history.break_coalesce();
+                if open.view.hit_scrollbar(lx, ly, origin.w, origin.h) {
+                    open.dragging_scrollbar = true;
+                    open.view.scroll_to_track_y(ly, origin.h);
+                    return;
+                }
+            }
+            if let Some(block_id) = self.open.as_ref().and_then(|o| o.view.hit_checkbox(lx, ly)) {
+                self.apply_command(Command::ToggleTask { id: block_id });
+                return;
+            }
+            if primary {
+                let link_url = self.engine.as_ref().and_then(|eng| {
+                    let open = self.open.as_ref()?;
+                    open.view.hit_link(eng, open.editor.doc(), lx, ly)
+                });
+                if let Some(url) = link_url {
+                    if let Err(err) = open_external_url(&url) {
+                        self.set_notice(err);
+                    }
+                    return;
+                }
+            }
+            let Some(pos) = self.hit_at(lx, ly) else {
+                return;
+            };
+            let Some(open) = self.open.as_mut() else {
                 return;
             };
             let now = Instant::now();
-            let repeated = self.last_click.is_some_and(|(t, p)| {
+            let repeated = open.last_click.is_some_and(|(t, p)| {
                 now.duration_since(t) < Duration::from_millis(500) && p == pos
             });
-            self.click_count = if repeated {
-                (self.click_count % 3) + 1
+            open.click_count = if repeated {
+                (open.click_count % 3) + 1
             } else {
                 1
             };
-            self.last_click = Some((now, pos));
+            open.last_click = Some((now, pos));
             let shift = input.mods() & mods::SHIFT != 0;
-            match self.click_count {
+            match open.click_count {
                 1 => {
                     if shift {
-                        // Shift+click extends from the current anchor.
-                        let anchor = self.editor.selection().anchor;
-                        self.editor.set_selection(Selection { anchor, focus: pos });
-                        self.drag_anchor = Some(anchor);
+                        let anchor = open.editor.selection().anchor;
+                        open.editor.set_selection(Selection { anchor, focus: pos });
+                        open.drag_anchor = Some(anchor);
                     } else {
-                        self.editor.set_selection(Selection::caret(pos));
-                        self.drag_anchor = Some(pos);
+                        open.editor.set_selection(Selection::caret(pos));
+                        open.drag_anchor = Some(pos);
                     }
                 }
                 2 => {
-                    if let Some(b) = self.editor.doc().get(pos.block) {
+                    if let Some(b) = open.editor.doc().get(pos.block) {
                         let (s, e) = terse_editor::editor::word_range(&b.text, pos.offset);
-                        self.editor.set_selection(Selection {
+                        open.editor.set_selection(Selection {
                             anchor: terse_editor::editor::Position::new(pos.block, s),
                             focus: terse_editor::editor::Position::new(pos.block, e),
                         });
                     }
-                    self.drag_anchor = None;
+                    open.drag_anchor = None;
                 }
                 _ => {
-                    if let Some(b) = self.editor.doc().get(pos.block) {
-                        self.editor.set_selection(Selection {
+                    if let Some(b) = open.editor.doc().get(pos.block) {
+                        open.editor.set_selection(Selection {
                             anchor: terse_editor::editor::Position::new(pos.block, 0),
                             focus: terse_editor::editor::Position::new(pos.block, b.text.len()),
                         });
                     }
-                    self.drag_anchor = None;
+                    open.drag_anchor = None;
                 }
             }
-            self.editor_view.reset_blink();
+            open.view.reset_blink();
         } else if down {
-            // Drag: extend the selection from the press anchor. Coordinates
-            // outside the viewport clamp to the nearest edge, so dragging past
-            // the window edges keeps working.
-            if let Some(anchor) = self.drag_anchor {
-                if let Some(focus) = self.hit_at(cx - origin.x, cy - origin.y) {
-                    if focus != self.editor.selection().focus {
-                        self.editor.set_selection(Selection { anchor, focus });
-                        self.editor_view.reset_blink();
+            if self.open.as_ref().is_some_and(|o| o.dragging_scrollbar) {
+                if let Some(open) = self.open.as_mut() {
+                    open.view.scroll_to_track_y(ly, origin.h);
+                }
+                return;
+            }
+            let anchor = self.open.as_ref().and_then(|o| o.drag_anchor);
+            if let Some(anchor) = anchor {
+                if origin.h > 0.0 {
+                    if cy < origin.y {
+                        if let Some(open) = self.open.as_mut() {
+                            open.view
+                                .scroll_by_clamped((cy - origin.y).max(-48.0) * 0.35);
+                        }
+                        Application::request_frame();
+                    } else if cy > origin.y + origin.h {
+                        if let Some(open) = self.open.as_mut() {
+                            open.view
+                                .scroll_by_clamped((cy - (origin.y + origin.h)).min(48.0) * 0.35);
+                        }
+                        Application::request_frame();
+                    }
+                }
+                if let Some(focus) = self.hit_at(lx, ly) {
+                    if let Some(open) = self.open.as_mut() {
+                        if focus != open.editor.selection().focus {
+                            open.editor.set_selection(Selection { anchor, focus });
+                            open.view.reset_blink();
+                        }
                     }
                 }
             }
         } else if released {
-            self.drag_anchor = None;
+            if let Some(open) = self.open.as_mut() {
+                open.drag_anchor = None;
+                open.dragging_scrollbar = false;
+            }
         }
     }
 
     /// Hit-test a viewport-space point through the last painted layout.
     fn hit_at(&mut self, x: f32, y: f32) -> Option<terse_editor::editor::Position> {
         let engine = self.engine.as_ref()?;
-        let (pos, upstream) = self.editor_view.hit_test(engine, self.editor.doc(), x, y)?;
-        self.editor_view.set_upstream(upstream);
+        let open = self.open.as_mut()?;
+        let (pos, upstream) = open.view.hit_test(engine, open.editor.doc(), x, y)?;
+        open.view.set_upstream(upstream);
         Some(pos)
     }
 
     fn move_focus(&mut self, dir: Dir, extend: bool, word: bool) {
-        self.editor_view.set_upstream(dir == Dir::Left);
-        if !extend && !self.editor.selection().is_caret() && !word {
-            let (start, end) = self.editor.selection().ordered(self.editor.doc());
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
+        open.view.set_upstream(dir == Dir::Left);
+        if !extend && !open.editor.selection().is_caret() && !word {
+            let (start, end) = open.editor.selection().ordered(open.editor.doc());
             self.set_caret(if dir == Dir::Left { start } else { end }, false);
             return;
         }
         if word {
-            self.editor.move_word(dir);
+            open.editor.move_word(dir);
         } else {
-            self.editor.move_focus(dir);
+            open.editor.move_focus(dir);
         }
         if !extend {
-            self.editor.collapse();
+            open.editor.collapse();
         }
-        self.editor_view.reset_blink();
+        open.view.reset_blink();
     }
 
     // ------------------------------------------------------------------
@@ -885,16 +1119,19 @@ impl App {
     // ------------------------------------------------------------------
 
     fn apply_command(&mut self, cmd: Command) {
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
         // SetSelection is caret-only movement; not pushed as doc-mutating tx.
         if let Command::SetSelection { sel } = &cmd {
-            self.editor_view.set_upstream(false);
-            self.editor.set_selection(*sel);
-            self.editor_view.reset_blink();
-            self.goal_column = None;
+            open.view.set_upstream(false);
+            open.editor.set_selection(*sel);
+            open.view.reset_blink();
+            open.goal_column = None;
             return;
         }
-        let rev_before = self.editor.doc().revision;
-        let tx = match Transaction::apply(&mut self.editor, cmd) {
+        let rev_before = open.editor.doc().revision;
+        let tx = match Transaction::apply(&mut open.editor, cmd) {
             Ok(t) => t,
             Err(e) => {
                 log::warn!("edit rejected: {e:?}");
@@ -902,59 +1139,36 @@ impl App {
             }
         };
         if tx.after_doc.revision == rev_before {
-            // Caret-state-only command (e.g. arming a pending mark at a
-            // collapsed caret): no undo entry, no autosave trigger.
+            // A no-op has no history entry and never schedules a save.
             return;
         }
-        self.history.push(tx);
-        self.mark_dirty();
-        self.editor_view.invalidate_layout();
-        self.goal_column = None;
+        open.history.push(tx);
+        open.mark_dirty();
     }
 
     fn undo(&mut self) {
-        if let Some((doc, sel)) = self.history.undo() {
-            *self.editor.doc_mut() = doc;
-            self.editor.set_selection(sel);
-            self.editor.sanitize();
-            self.editor_view.invalidate_layout();
-            self.mark_dirty();
-        }
+        self.replay(History::undo);
     }
 
     fn redo(&mut self) {
-        if let Some((doc, sel)) = self.history.redo() {
-            *self.editor.doc_mut() = doc;
-            self.editor.set_selection(sel);
-            self.editor.sanitize();
-            self.editor_view.invalidate_layout();
-            self.mark_dirty();
+        self.replay(History::redo);
+    }
+
+    fn replay(&mut self, step: fn(&mut History) -> Option<(Doc, Selection)>) {
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
+        if let Some((doc, sel)) = step(&mut open.history) {
+            *open.editor.doc_mut() = doc;
+            open.editor.set_selection(sel);
+            open.view.set_upstream(false);
+            open.mark_dirty();
         }
     }
 
     /// Recount only after a document change, never on caret or wheel frames.
-    pub fn note_counts(&mut self) -> (usize, usize) {
-        let blocks = &self.editor.doc().blocks;
-        *self.note_counts.get_or_insert_with(|| {
-            let words = blocks
-                .iter()
-                .map(|b| b.text.split_whitespace().count())
-                .sum();
-            let chars = blocks.iter().map(|b| b.text.chars().count()).sum::<usize>()
-                + blocks.len().saturating_sub(1);
-            (words, chars)
-        })
-    }
-
-    fn mark_dirty(&mut self) {
-        self.note_counts = None;
-        let now = Instant::now();
-        self.dirty_since.get_or_insert(now);
-        self.last_edit_at = Some(now);
-        // More input during a failed save must not bypass the retry backoff.
-        if self.save_state != SaveState::Error {
-            self.save_state = SaveState::Modified;
-        }
+    pub fn note_counts(&mut self) -> Option<(usize, usize)> {
+        self.open.as_mut().map(OpenDocument::note_counts)
     }
 
     // ------------------------------------------------------------------
@@ -962,22 +1176,20 @@ impl App {
     // ------------------------------------------------------------------
 
     fn install_document(&mut self, doc: Doc) {
-        self.note_counts = None;
-        self.current_doc_id = Some(doc.id);
-        self.editor = Editor::new(doc);
-        self.history = History::new();
-        self.editor_view = EditorView::new();
+        self.cancel_paste();
+        self.open = Some(OpenDocument::new(doc));
+        self.cached_editor_dl = None;
         self.editor_dl_signature = None;
-        self.last_blob_scan = None;
         self.image_cache.clear_failures();
-        self.goal_column = None;
-        self.drag_anchor = None;
-        self.last_click = None;
-        self.paste_requested_at = None;
-        self.dirty_since = None;
-        self.last_edit_at = None;
-        self.last_save_attempt = None;
-        self.save_state = SaveState::Saved;
+    }
+
+    fn close_document(&mut self) {
+        self.cancel_paste();
+        self.open = None;
+        self.cached_editor_dl = None;
+        self.editor_dl_signature = None;
+        self.editor_rect = Rect::ZERO;
+        self.image_cache.clear_failures();
     }
 
     pub fn new_document(&mut self) {
@@ -1043,24 +1255,33 @@ impl App {
     // Note lifecycle: trash / restore / delete forever / export
     // ------------------------------------------------------------------
 
-    /// Move a note to trash (soft delete). The open note being trashed gets
-    /// a clean replacement (the next note, else a fresh one) so the editor
-    /// never shows a document the store just hid.
+    /// Move a note to trash (soft delete). Trashing the open note saves its
+    /// pending edits and switches to the next active note if one exists, or
+    /// closes the editor into the empty workspace state when it was the last
+    /// active note.
     pub fn trash_note(&mut self, id: DocId) {
-        let outcome = if self.current_doc_id != Some(self.editor.doc().id) {
-            Err(terse_store::StoreError::Conflict(
-                "active note and edit buffer disagree",
-            ))
-        } else if self.current_doc_id == Some(id) {
-            self.store.trash_open_document(self.editor.doc()).map(Some)
-        } else {
-            self.store.trash_document(id).map(|()| None)
+        enum TrashOutcome {
+            Background,
+            Replaced(Option<Doc>),
+        }
+        let outcome = match self.open.as_ref() {
+            Some(open) if open.id() == id => self
+                .store
+                .trash_open_document(open.editor.doc())
+                .map(TrashOutcome::Replaced),
+            _ => self
+                .store
+                .trash_document(id)
+                .map(|()| TrashOutcome::Background),
         };
         match outcome {
-            Ok(replacement) => {
+            Ok(result) => {
                 log::info!("trashed document {}", id.0);
-                if let Some(doc) = replacement {
-                    self.install_document(doc);
+                if let TrashOutcome::Replaced(replacement) = result {
+                    match replacement {
+                        Some(doc) => self.install_document(doc),
+                        None => self.close_document(),
+                    }
                 }
                 // Even if the subsequent refresh fails, the old row must
                 // never offer to reopen a trashed document for editing.
@@ -1073,9 +1294,20 @@ impl App {
     }
 
     /// Restore a trashed note back to active, searchable state.
+    ///
+    /// If no note is currently open, opens the restored note immediately so
+    /// restoring into an empty workspace lands back in the editor without
+    /// changing the active sidebar tab.
     pub fn restore_note(&mut self, id: DocId) {
         match self.store.restore_document(id) {
             Ok(()) => {
+                if self.open.is_none() {
+                    match self.store.load_active_document(id) {
+                        Ok(Some(doc)) => self.install_document(doc),
+                        Ok(None) => log::warn!("restored note {} could not be loaded", id.0),
+                        Err(e) => log::warn!("could not open restored note {}: {e}", id.0),
+                    }
+                }
                 self.refresh_docs();
                 self.set_notice("Note restored.");
             }
@@ -1096,30 +1328,55 @@ impl App {
         }
     }
 
+    /// Execute a confirmed "empty trash", permanently deleting every trashed
+    /// note in one atomic store transaction.
+    pub fn empty_trash(&mut self) {
+        match self.store.empty_trash() {
+            Ok(0) => {
+                self.refresh_docs();
+            }
+            Ok(1) => {
+                log::info!("emptied trash (1 document)");
+                self.refresh_docs();
+                self.set_notice("Trash emptied (1 note deleted).");
+            }
+            Ok(n) => {
+                log::info!("emptied trash ({n} documents)");
+                self.refresh_docs();
+                self.set_notice(format!("Trash emptied ({n} notes deleted)."));
+            }
+            Err(e) => self.set_notice(format!("Could not empty trash: {e}")),
+        }
+    }
+
     /// Ask the host for a save path and export `id` as Markdown there.
     /// Returns false when the user cancelled the picker.
     pub fn export_note_pick(&mut self, id: DocId) -> bool {
-        let title = if self.current_doc_id == Some(id) {
-            self.editor.doc().title()
-        } else {
-            self.docs
+        let title = match self.open.as_ref() {
+            Some(open) if open.id() == id => open.editor.doc().title(),
+            _ => self
+                .docs
                 .iter()
                 .chain(&self.trashed)
                 .find(|d| d.id == id)
                 .map(|d| d.title.clone())
-                .unwrap_or_default()
+                .unwrap_or_default(),
         };
         let title = if title.is_empty() { "untitled" } else { &title };
         let default_name = format!("{}.md", export_file_stem(title));
-        match optics_window::FileDialog::new()
+        match portico_window::FileDialog::new()
             .title("Export note as Markdown")
+            .filter(FileFilter {
+                name: Some("Markdown"),
+                pattern: "*.md;*.markdown",
+            })
             .pick_save_path(Some(&default_name))
         {
             Ok(uri) => {
                 // file:// URI → local path; the picker already ensured a
                 // user-chosen destination, so an unmappable URI is the only
                 // failure and it surfaces as a notice.
-                match optics_window::file_uri_to_path(&uri) {
+                match portico_window::file_uri_to_path(&uri) {
                     Some(path) => {
                         self.pending = Pending::Export {
                             id,
@@ -1144,11 +1401,18 @@ impl App {
     /// Open a native file picker to ingest a local image into the blob store
     /// and insert `![name](blob://<hash>)` at the caret (`Ctrl+Shift+M`).
     pub fn insert_image_pick(&mut self) -> bool {
-        match optics_window::FileDialog::new()
+        if self.open.is_none() {
+            return false;
+        }
+        match portico_window::FileDialog::new()
             .title("Insert image")
+            .filter(FileFilter {
+                name: Some("Images"),
+                pattern: "*.png;*.jpg;*.jpeg;*.gif;*.webp;*.bmp;*.svg",
+            })
             .pick_path()
         {
-            Ok(uri) => match optics_window::file_uri_to_path(&uri) {
+            Ok(uri) => match portico_window::file_uri_to_path(&uri) {
                 Some(path) => {
                     self.pending = Pending::InsertImage { path: path.into() };
                     true
@@ -1166,47 +1430,14 @@ impl App {
         }
     }
 
-    /// Ingest raw image bytes (e.g. from the OS clipboard) into the blob store
-    /// and insert the resulting `![alt](blob://<hash>)` snippet as a normal
-    /// undoable edit.
-    fn paste_image_bytes(&mut self, bytes: &[u8], alt: &str) {
-        match media::ingest_image_bytes(&self.store, bytes, alt) {
-            Ok((meta, md)) => {
-                self.apply_command(Command::Paste { text: md });
-                self.set_notice(format!("Image archived ({} bytes).", meta.byte_len));
-            }
-            Err(e) => self.set_notice(format!("Could not paste image: {e}")),
-        }
-    }
-
-    /// Handle pasted text from `optics-ui`. If the text is a single-line local
-    /// image file path or `file://` URI, archive the image into the blob store
-    /// instead of inserting a fragile local path.
-    fn handle_pasted_text(&mut self, text: String) {
-        if let Some(res) = media::try_ingest_pasted_image_path(&self.store, &text) {
-            match res {
-                Ok((meta, md)) => {
-                    self.apply_command(Command::Paste { text: md });
-                    self.set_notice(format!("Image archived ({} bytes).", meta.byte_len));
-                }
-                Err(e) => self.set_notice(format!("Could not paste image: {e}")),
-            }
-            return;
-        }
-        self.apply_command(Command::Paste { text });
-    }
-
     // ------------------------------------------------------------------
     // Persistence / autosave
     // ------------------------------------------------------------------
 
     fn autosave_remaining(&self) -> Option<Duration> {
-        autosave_delay(
-            self.save_state,
-            self.last_edit_at.map(|t| t.elapsed()),
-            self.dirty_since.map(|t| t.elapsed()),
-            self.last_save_attempt.map(|t| t.elapsed()),
-        )
+        self.open
+            .as_ref()
+            .and_then(OpenDocument::autosave_remaining)
     }
 
     fn maybe_autosave(&mut self) {
@@ -1215,7 +1446,7 @@ impl App {
         }
     }
 
-    fn save_now(&mut self) {
+    pub fn save_now(&mut self) {
         let _ = self.try_save();
     }
 
@@ -1223,23 +1454,33 @@ impl App {
     /// on failure `Error`, and the message is returned so callers deciding
     /// whether the buffer may be dropped can refuse (it never may).
     fn try_save(&mut self) -> Result<(), String> {
-        let was_error = self.save_state == SaveState::Error;
-        self.save_state = SaveState::Saving;
-        self.last_save_attempt = None;
-        let result = if self.current_doc_id == Some(self.editor.doc().id) {
-            self.store.save_document(self.editor.doc())
-        } else {
-            Err(terse_store::StoreError::Conflict(
-                "active note and edit buffer disagree",
-            ))
+        let (was_error, result) = {
+            let Some(open) = self.open.as_mut() else {
+                return Ok(());
+            };
+            let was_error = open.save_state == SaveState::Error;
+            open.save_state = SaveState::Saving;
+            open.last_save_attempt = None;
+            let result = self.store.save_document(open.editor.doc());
+            match &result {
+                Ok(receipt) => {
+                    open.editor.doc_mut().mark_persisted(receipt.version());
+                    open.history.mark_persisted(receipt.version());
+                    open.dirty_since = None;
+                    open.last_edit_at = None;
+                    open.save_state = SaveState::Saved;
+                }
+                Err(e) => {
+                    // A stale draft cannot become current just by waiting. Keep it
+                    // available for export and explicit retries without a timer loop.
+                    open.last_save_attempt = e.is_transient().then(Instant::now);
+                    open.save_state = SaveState::Error;
+                }
+            }
+            (was_error, result)
         };
         match result {
-            Ok(receipt) => {
-                self.editor.doc_mut().mark_persisted(receipt.version());
-                self.history.mark_persisted(receipt.version());
-                self.dirty_since = None;
-                self.last_edit_at = None;
-                self.save_state = SaveState::Saved;
+            Ok(_) => {
                 if was_error {
                     // Replace the stale "Save failed" notice left by the
                     // previous attempt.
@@ -1249,12 +1490,8 @@ impl App {
                 Ok(())
             }
             Err(e) => {
-                // A stale draft cannot become current just by waiting. Keep it
-                // available for export and explicit retries without a timer loop.
-                self.last_save_attempt = e.is_transient().then(Instant::now);
                 log::error!("save failed: {e}");
-                self.save_state = SaveState::Error;
-                self.set_notice(format!("Save failed — your edit is kept. {e}"));
+                self.set_error_notice(format!("Save failed — your edit is kept. {e}"));
                 Err(e.to_string())
             }
         }
@@ -1265,7 +1502,10 @@ impl App {
     /// was already clean); `Err` means it is still unsaved and the caller
     /// must not drop it.
     fn flush_if_dirty(&mut self) -> Result<(), String> {
-        if matches!(self.save_state, SaveState::Modified | SaveState::Error) {
+        if matches!(
+            self.save_state(),
+            Some(SaveState::Modified | SaveState::Error)
+        ) {
             self.try_save()
         } else {
             Ok(())
@@ -1276,8 +1516,11 @@ impl App {
         let Err(save_error) = self.flush_if_dirty() else {
             return Ok(());
         };
+        let Some(open) = self.open.as_ref() else {
+            return Ok(());
+        };
         let recovery =
-            write_recovery_copy(&self.store, self.editor.doc(), &recovery_dirs(&self.store));
+            write_recovery_copy(&self.store, open.editor.doc(), &recovery_dirs(&self.store));
         let report = match recovery {
             Ok(path) => format!("recovery copy written to {}", path.display()),
             Err(error) => format!("recovery copy FAILED ({error})"),
@@ -1291,10 +1534,27 @@ impl App {
     // Status-bar notice
     // ------------------------------------------------------------------
 
-    /// Surface a transient status-bar message (expires after NOTICE_TTL).
+    /// Surface a transient status-bar message (expires after NOTICE_TTL) and
+    /// queue a polite live-region announcement for assistive technology.
     fn set_notice(&mut self, msg: impl Into<String>) {
-        self.notice = Some(msg.into());
+        let text = msg.into();
+        self.pending_announcement = Some((text.clone(), AnnouncementPriority::Polite));
+        self.notice = Some(text);
         self.notice_at = Some(Instant::now());
+    }
+
+    /// Surface an error status-bar message with an assertive live-region
+    /// announcement.
+    fn set_error_notice(&mut self, msg: impl Into<String>) {
+        let text = msg.into();
+        self.pending_announcement = Some((text.clone(), AnnouncementPriority::Assertive));
+        self.notice = Some(text);
+        self.notice_at = Some(Instant::now());
+    }
+
+    /// Drain any pending live-region announcement for `Frame::announce`.
+    pub fn take_announcement(&mut self) -> Option<(String, AnnouncementPriority)> {
+        self.pending_announcement.take()
     }
 
     /// Clear the notice once it has been shown long enough.
@@ -1330,10 +1590,9 @@ impl App {
             Pending::Export { id, path } => {
                 // The current buffer includes edits made since the last
                 // save, including a draft the user is trying to rescue.
-                let document = if self.current_doc_id == Some(id) {
-                    Ok(Some(self.editor.doc().clone()))
-                } else {
-                    self.store.load_document(id)
+                let document = match self.open.as_ref() {
+                    Some(open) if open.id() == id => Ok(Some(open.editor.doc().clone())),
+                    _ => self.store.load_document(id),
                 };
                 match document {
                     Ok(Some(doc)) => {
@@ -1351,13 +1610,12 @@ impl App {
                     Err(e) => self.set_notice(format!("Could not load note for export: {e}")),
                 }
             }
-            Pending::InsertImage { path } => match media::ingest_image_file(&self.store, &path) {
-                Ok((meta, md)) => {
-                    self.apply_command(Command::Paste { text: md });
-                    self.set_notice(format!("Image archived ({} bytes).", meta.byte_len));
+            Pending::InsertImage { path } => {
+                if self.open.is_none() {
+                    return;
                 }
-                Err(e) => self.set_notice(format!("Could not insert image: {e}")),
-            },
+                self.insert_image(media::ingest_image_file(&self.store, &path));
+            }
         }
     }
 
@@ -1365,21 +1623,21 @@ impl App {
     // Paint
     // ------------------------------------------------------------------
 
-    /// The caret this frame paints, or `None` while the blink phase is off.
+    /// The caret this frame paints, or `None` while the blink phase is off
+    /// or no document is open.
     ///
     /// One function so the painted pixels and the repaint signature cannot
     /// disagree: `canvas_signature` hashes exactly this value.
     fn canvas_caret(&self) -> Option<terse_editor::editor::Position> {
-        if self.search_focused || self.confirm_delete.is_some() || self.settings_open {
+        let open = self.open.as_ref()?;
+        if !self.editor_owns_input() {
             return None;
         }
         // Always pass the caret while composing: the preedit is painted at the
         // caret position and would otherwise disappear mid-composition.
-        if !self.settings.blink_caret
-            || self.editor_view.caret_visible()
-            || self.editor_view.preedit().is_some()
+        if !self.settings.blink_caret || open.view.caret_visible() || open.view.preedit().is_some()
         {
-            Some(self.editor.caret())
+            Some(open.editor.caret())
         } else {
             None
         }
@@ -1399,11 +1657,12 @@ impl App {
     /// (text, spans, block kinds), the selection and caret, the scroll offset,
     /// the IME preedit, the viewport geometry and the palette.
     #[cfg(test)]
-    fn canvas_signature(&self) -> u64 {
+    fn canvas_signature(&self) -> Option<u64> {
         self.editor_signature(self.display_size.0, self.display_size.1, 1.0)
     }
 
-    fn editor_signature(&self, viewport_w: f32, viewport_h: f32, scale: f32) -> u64 {
+    fn editor_signature(&self, viewport_w: f32, viewport_h: f32, scale: f32) -> Option<u64> {
+        let open = self.open.as_ref()?;
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         let mut mix = |bytes: &[u8]| {
             for b in bytes {
@@ -1411,10 +1670,10 @@ impl App {
                 h = h.wrapping_mul(0x1000_0000_01b3);
             }
         };
-        let selection = self.editor.selection();
-        mix(&self.editor.doc().id.0.to_le_bytes());
-        mix(&[self.editor_view.upstream() as u8]);
-        mix(&self.editor.doc().revision.to_le_bytes());
+        let selection = open.editor.selection();
+        mix(&open.editor.doc().id.0.to_le_bytes());
+        mix(&[open.view.upstream() as u8]);
+        mix(&open.editor.doc().revision.to_le_bytes());
         mix(&selection.anchor.block.0.to_le_bytes());
         mix(&(selection.anchor.offset as u64).to_le_bytes());
         mix(&selection.focus.block.0.to_le_bytes());
@@ -1427,8 +1686,8 @@ impl App {
             }
             None => mix(&[0]),
         }
-        mix(&self.editor_view.scroll_offset().to_bits().to_le_bytes());
-        if let Some((text, cursor)) = self.editor_view.preedit() {
+        mix(&open.view.scroll_offset().to_bits().to_le_bytes());
+        if let Some((text, cursor)) = open.view.preedit() {
             mix(&[2]);
             mix(&(*cursor as u64).to_le_bytes());
             mix(text.as_bytes());
@@ -1437,25 +1696,71 @@ impl App {
         mix(&viewport_h.to_bits().to_le_bytes());
         mix(&scale.to_bits().to_le_bytes());
         mix(&self.settings.font_size.to_bits().to_le_bytes());
+        mix(&[self.settings.body_font as u8]);
+        mix(&self.settings.line_height.to_bits().to_le_bytes());
+        mix(&[
+            u8::from(self.settings.wide_page),
+            u8::from(self.settings.compact_headings),
+            u8::from(self.settings.accent_quotes),
+            u8::from(self.settings.code_background),
+        ]);
         mix(&self.image_cache.generation().to_le_bytes());
         mix(&[u8::from(self.dark)]);
-        h
+        Some(h)
     }
 
-    /// Drain finished background image decodes into GPU textures and queue any
-    /// newly referenced `blob://` images in the current document.
-    pub fn pump_images(&mut self) {
+    /// Phase 1 (before display-list recording): drain finished background
+    /// decodes into GPU textures and propagate newly decoded dimensions so
+    /// this frame paints ready images immediately.
+    pub fn poll_image_uploads(&mut self) {
         let uploaded = self.image_cache.poll_uploads(self.gfx_device.as_ref());
-        let scan_key = (self.current_doc_id, self.editor.doc().revision);
-        if uploaded || self.last_blob_scan != Some(scan_key) {
-            self.last_blob_scan = Some(scan_key);
-            let refs = terse_store::blobs::extract_doc_blob_refs(self.editor.doc());
-            for hash in refs {
-                self.image_cache.request(&self.store, &hash);
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
+        if uploaded {
+            open.view.invalidate_image_window();
+            for hash in open.view.image_window() {
                 if let Some(dims) = self.image_cache.dims_of(&hash) {
-                    self.editor_view.set_image_dims(hash, dims);
+                    open.view.set_image_dims(hash, dims);
                 }
             }
+        }
+    }
+
+    /// Phase 2 (after layout & caret auto-scroll): fetch lightweight SQLite
+    /// metadata dimensions on document change and enqueue decodes strictly for
+    /// images inside the live viewport + prefetch window (`[INV-APP-06]`).
+    pub fn schedule_viewport_images(&mut self) {
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
+        let rev = open.editor.doc().revision;
+        let generation = self.image_cache.generation();
+        let mut dims_updated = false;
+        if open.last_blob_scan != Some(rev) {
+            open.last_blob_scan = Some(rev);
+            for hash in terse_store::blobs::extract_doc_blob_refs(open.editor.doc()) {
+                if let Some(dims) = self.image_cache.query_dims(&self.store, &hash) {
+                    dims_updated |= open.view.set_image_dims(hash, dims);
+                }
+            }
+        }
+
+        if let Some(window) = open.view.take_changed_image_window() {
+            self.image_cache.set_active_window(window.iter().cloned());
+            for hash in window {
+                self.image_cache.request(&self.store, &hash);
+                if let Some(dims) = self.image_cache.dims_of(&hash) {
+                    dims_updated |= open.view.set_image_dims(hash, dims);
+                }
+            }
+        }
+
+        if dims_updated || self.image_cache.generation() != generation {
+            // Metadata and synchronous failures arrive after painting. No
+            // worker will wake an idle editor to replace these placeholders.
+            self.editor_dl_signature = None;
+            Application::request_frame();
         }
     }
 
@@ -1464,18 +1769,24 @@ impl App {
     ///
     /// When the derived input fingerprint matches `editor_dl_signature`, this
     /// is an O(1) cache hit: no encoding runs and `editor_dl_revision` stays
-    /// unchanged so `optics-ui` skips editor repainting completely.
+    /// unchanged so `portico-ui` skips editor repainting completely.
     pub fn ensure_editor_display_list(&mut self, viewport_w: f32, viewport_h: f32, scale: f32) {
         let scale = scale.max(0.1);
         let viewport_w = viewport_w.max(1.0);
         let viewport_h = viewport_h.max(1.0);
-        let sig = self.editor_signature(viewport_w, viewport_h, scale);
+        let Some(sig) = self.editor_signature(viewport_w, viewport_h, scale) else {
+            return;
+        };
         if self.editor_dl_signature == Some(sig) && self.cached_editor_dl.is_some() {
             return;
         }
 
+        let theme = self.render_theme();
         let caret = self.canvas_caret();
         let Some(engine) = self.engine.as_ref() else {
+            return;
+        };
+        let Some(open) = self.open.as_mut() else {
             return;
         };
         engine.set_scale(scale);
@@ -1486,46 +1797,38 @@ impl App {
             BodyFont::Serif => Family::OPTICS_TEXT_FAMILY_SERIF,
             BodyFont::Mono => Family::OPTICS_TEXT_FAMILY_MONO,
         });
-        self.editor_view.configure(self.settings);
+        open.view.configure(self.settings);
 
         let Ok(mut encoder) = optics_gfx::Encoder::new() else {
             return;
         };
 
-        let theme = if self.dark {
-            terse_render::Theme::dark()
-        } else {
-            terse_render::Theme::light()
-        };
-        let selection = self.editor.selection();
-        let body_px = self.settings.font_size;
-        let preedit: Option<(String, u32)> =
-            self.editor_view.preedit().map(|(t, c)| (t.clone(), *c));
+        let selection = open.editor.selection();
+        let preedit: Option<(String, u32)> = open.view.preedit().map(|(t, c)| (t.clone(), *c));
         let preedit_ref = preedit.as_ref().map(|(t, c)| (t.as_str(), *c));
 
         // Pure local logical coordinates (0, 0, viewport_w, viewport_h):
-        // optics-ui applies origin translation, viewport clipping, and HiDPI scale.
+        // portico-ui applies origin translation, viewport clipping, and HiDPI scale.
         // Bracket in an `optics-text` upload batch (Optics ADR-0193) so all glyph
         // rasterisations for this frame coalesce into a single per-page GPU upload.
         engine.batch(|| {
-            self.editor_view.paint_with_images(
+            open.view.paint_with_images(
                 &mut encoder,
                 engine,
-                theme,
-                self.editor.doc(),
+                theme.doc,
+                open.editor.doc(),
                 caret,
                 selection,
                 preedit_ref,
                 viewport_w,
                 viewport_h,
-                body_px,
                 Some(&mut self.image_cache),
             )
         });
 
         if let Ok(dl) = encoder.finish() {
             self.cached_editor_dl = Some(dl);
-            self.editor_dl_signature = Some(self.editor_signature(viewport_w, viewport_h, scale));
+            self.editor_dl_signature = self.editor_signature(viewport_w, viewport_h, scale);
             self.editor_dl_revision = self.editor_dl_revision.wrapping_add(1).max(1);
         }
     }
@@ -1544,15 +1847,15 @@ impl App {
             earliest = Some(earliest.map_or(ms, |cur| cur.min(ms)));
         };
 
-        if self.settings.blink_caret
-            && !self.settings_open
-            && !overlay_open
-            && !self.search_focused
-            && self.confirm_delete.is_none()
-        {
-            if let Some(blink_ms) = self.editor_view.next_blink_ms() {
-                arm(blink_ms);
+        if let Some(open) = self.open.as_ref() {
+            if self.settings.blink_caret && !overlay_open && self.editor_owns_input() {
+                if let Some(blink_ms) = open.view.next_blink_ms() {
+                    arm(blink_ms);
+                }
             }
+        }
+        if let Some(paste) = &self.pending_paste {
+            arm(paste.remaining().as_millis() as u32);
         }
         if let Some(rem) = self.autosave_remaining() {
             arm(rem.as_millis().min(u32::MAX as u128) as u32);
@@ -1562,6 +1865,26 @@ impl App {
             arm(rem.as_millis().min(u32::MAX as u128) as u32);
         }
         earliest
+    }
+
+    /// Toggle the command palette overlay (`Ctrl+K` / `Cmd+K`).
+    pub fn toggle_palette(&mut self) {
+        self.palette_open = !self.palette_open;
+        if self.palette_open {
+            self.palette_query.set("");
+        }
+    }
+
+    /// Follow live OS light/dark transitions reported by `portico-app` when
+    /// `ThemeMode::Auto` is active (O(1) field read, zero platform polling).
+    fn sync_system_theme(&mut self) {
+        let os_dark = Application::prefers_dark();
+        if self.last_os_dark.replace(os_dark) == Some(!os_dark)
+            && self.settings.theme_mode == ThemeMode::Auto
+        {
+            self.dark = os_dark;
+            self.editor_dl_signature = None;
+        }
     }
 
     /// Toggle light / dark theme mode and persist.
@@ -1597,51 +1920,24 @@ impl App {
         }
         self.settings = settings;
         self.editor_dl_signature = None;
-        self.dark = settings
-            .theme_mode
-            .resolve(Some(optics_window::system_prefers_dark()));
+        self.dark = settings.theme_mode.resolve(system_dark());
     }
 
-    /// Share the editor palette with native controls.
-    pub fn ui_theme(&self) -> Theme {
-        let base = if self.dark {
-            Theme::dark()
+    pub fn render_theme(&self) -> crate::theme::AppTheme {
+        if self.dark {
+            crate::theme::AppTheme::dark()
         } else {
-            Theme::light()
-        };
-        let t = if self.dark {
-            terse_render::Theme::dark()
-        } else {
-            terse_render::Theme::light()
-        };
-        let overlay_alpha = if self.dark { 0x58 } else { 0x26 };
-        base.with_bg(rgba_to_color(t.sidebar))
-            .with_fg(rgba_to_color(t.text))
-            .with_accent(rgba_to_color(t.accent))
-            .with_border(rgba_to_color(t.border))
-            .with_hover(rgba_to_color(t.hover))
-            .with_active(rgba_to_color(t.active))
-            .with_surface(rgba_to_color(t.card))
-            .with_surface_sunken(rgba_to_color(t.surface_sunken))
-            .with_surface_elevated(rgba_to_color(t.card))
-            .with_success(rgba_to_color(t.success()))
-            .with_warning(rgba_to_color(t.warning()))
-            .with_error(rgba_to_color(t.danger()))
-            .with_overlay_shadow(Shadow::new(
-                0.0,
-                8.0,
-                20.0,
-                0.0,
-                Color::rgba(0, 0, 0, overlay_alpha),
-            ))
-            .with_corner_radius(5.0)
-            .with_border_width(0.0)
-            .with_padding(10.0)
+            crate::theme::AppTheme::light()
+        }
     }
 }
 
-fn rgba_to_color(c: Rgba) -> Color {
-    Color::rgba(c.r, c.g, c.b, c.a)
+fn system_dark() -> Option<bool> {
+    match portico_window::query_system_color_scheme() {
+        ColorScheme::PreferDark => Some(true),
+        ColorScheme::PreferLight => Some(false),
+        ColorScheme::NoPreference => None,
+    }
 }
 
 /// Prefer the workspace volume. If it became unwritable, a private per-user
@@ -1769,65 +2065,49 @@ pub(crate) fn export_file_stem(title: &str) -> String {
         .collect()
 }
 
-/// Drop control characters a platform text path must never deliver: the C0
-/// range and DEL (U+007F). Newline is kept (`Shift+Enter` delivers `"\n"`),
-/// and C1 controls (U+0080..=U+009F) pass through as valid IME/clipboard text.
-pub(crate) fn strip_control_chars(text: &str) -> String {
-    if !text.chars().any(|c| c.is_ascii_control() && c != '\n') {
-        return text.to_string();
+fn validate_external_url(url: &str) -> Result<&str, String> {
+    let trimmed = url.trim();
+    if trimmed.starts_with("https://")
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("mailto:")
+    {
+        Ok(trimmed)
+    } else {
+        Err(format!("Unsupported link scheme: {trimmed}"))
     }
-    text.chars()
-        .filter(|c| !(c.is_ascii_control() && *c != '\n'))
-        .collect()
+}
+
+fn open_external_url(url: &str) -> Result<(), String> {
+    let url = validate_external_url(url)?;
+    #[cfg(target_os = "linux")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(url);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        c.arg(url);
+        c
+    };
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", "start", "", url]);
+        c
+    };
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Could not open link: {e}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // -- control-character stripping at the platform text boundary ----------
-    // The Delete-key regression: an older Optics window backend delivered
-    // "\x7f" as committed text alongside the (correct) key event, so every
-    // Delete press inserted an invisible byte into the document.
-
-    #[test]
-    fn strip_keeps_plain_and_multibyte_text() {
-        assert_eq!(strip_control_chars("hello"), "hello");
-        assert_eq!(strip_control_chars("héllo—世界"), "héllo—世界");
-        assert_eq!(strip_control_chars(""), "");
-    }
-
-    #[test]
-    fn strip_drops_del_byte() {
-        assert_eq!(strip_control_chars("a\u{7f}b"), "ab");
-        // the exact payload a Delete press produced pre-fix
-        assert_eq!(strip_control_chars("\u{7f}"), "");
-    }
-
-    #[test]
-    fn strip_drops_c0_but_keeps_newline() {
-        assert_eq!(strip_control_chars("a\u{8}b\u{9}c"), "abc"); // BS, HT
-        assert_eq!(strip_control_chars("a\rb"), "ab"); // CR
-        assert_eq!(strip_control_chars("a\u{1b}b"), "ab"); // ESC
-        // Shift+Enter inserts "\n" via the key path; it must survive.
-        assert_eq!(strip_control_chars("a\nb"), "a\nb");
-    }
-
-    #[test]
-    fn strip_keeps_c1_controls_as_ime_text() {
-        // C1 (U+0080..=U+009F) arrives as good-faith IME/clipboard text
-        // (e.g. U+0085 NEL); only the ASCII controls are stripped.
-        assert_eq!(strip_control_chars("a\u{85}b"), "a\u{85}b");
-        assert_eq!(strip_control_chars("a\u{9f}b"), "a\u{9f}b");
-    }
-
-    #[test]
-    fn strip_mixed_payload_loses_only_controls() {
-        // A composed frame's text_utf8 after the fix would never carry
-        // these, but if it ever does, only the controls vanish.
-        assert_eq!(strip_control_chars("你\u{7f}好"), "你好");
-        assert_eq!(strip_control_chars("a\u{0}b\u{7f}c"), "abc");
-    }
 
     #[test]
     fn autosave_policy() {
@@ -1859,27 +2139,184 @@ mod tests {
         assert_eq!(export_file_stem(""), "");
     }
 
-    fn test_app() -> App {
+    impl App {
+        fn open_doc(&self) -> &OpenDocument {
+            self.open.as_ref().expect("expected an open document")
+        }
+
+        fn open_doc_mut(&mut self) -> &mut OpenDocument {
+            self.open.as_mut().expect("expected an open document")
+        }
+    }
+
+    fn empty_test_app() -> App {
         App::new(Store::open_memory().unwrap()).unwrap()
+    }
+
+    fn test_app() -> App {
+        let mut app = empty_test_app();
+        app.new_document();
+        app
+    }
+
+    #[test]
+    fn copy_code_action_uses_the_visible_header_without_moving_the_caret() {
+        use portico_app::{HeadlessApp, HeadlessConfig};
+        let mut app = test_app();
+        let src = "~~~shell\n  echo 你好\n~~~\nAfter";
+        app.apply_command(Command::Paste {
+            text: src.to_owned(),
+        });
+        app.settings.blink_caret = false;
+        assert_eq!(app.code_at_caret(), None);
+        let state = RefCell::new(app);
+        let host = HeadlessApp::builder(
+            Config::new("Terse").unwrap().size(1080, 720),
+            HeadlessConfig::gpu(),
+        )
+        .on_start(|mut host| {
+            let mut app = state.borrow_mut();
+            app.engine = Some(TextEngine::new(host.optics_gfx_device()).unwrap());
+            app.icons = ChromeIcons::register(host.ui());
+            true
+        })
+        .on_stop(|_| {
+            let mut app = state.borrow_mut();
+            app.cached_editor_dl = None;
+            app.engine = None;
+        })
+        .start(|f, i| {
+            let mut app = state.borrow_mut();
+            app.consume_input(f, i);
+            chrome::build(f, &mut app);
+        });
+        let mut host = match host {
+            Ok(h) => h,
+            Err(err)
+                if std::env::var("TERSE_REQUIRE_GRAPHICS_TESTS").as_deref() != Ok("1")
+                    && std::env::var_os("OPTICS_TEST_REQUIRE_GPU").is_none() =>
+            {
+                eprintln!("skipping headless GPU test: {err}");
+                return;
+            }
+            Err(err) => panic!("headless GPU: {err}"),
+        };
+        host.step_frames(3, 0.016).unwrap();
+        let (id, rect) = {
+            let mut app = state.borrow_mut();
+            let origin = app.editor_rect;
+            app.cursor = (origin.x + origin.w * 0.5, origin.y + 50.);
+            app.hovered_code_action().expect("hovered code block")
+        };
+        let caret = state.borrow().open_doc().editor.caret();
+        host.click_at(rect.x + rect.w * 0.5, rect.y + rect.h * 0.5)
+            .unwrap();
+        host.step_frames(2, 0.016).unwrap();
+        {
+            let app = state.borrow();
+            assert_eq!(app.open_doc().editor.caret(), caret);
+            assert_eq!(app.notice.as_deref(), Some("Code copied"));
+            assert_eq!(app.code_body(id), Some("  echo 你好"));
+            assert_eq!(app.open_doc().editor.doc().body_text(), src);
+        }
+        // The same action works by keyboard without a pointer on the card.
+        {
+            let mut app = state.borrow_mut();
+            app.notice = None;
+            app.set_caret(terse_editor::editor::Position::new(id, 10), false);
+            assert_eq!(app.code_at_caret(), Some(id));
+        }
+        host.press_key(key::char('k'), mods::CTRL).unwrap();
+        host.step_frames(2, 0.016).unwrap();
+        host.type_text("Copy code").unwrap();
+        host.step_frames(2, 0.016).unwrap();
+        host.press_key(key::RETURN, 0).unwrap();
+        host.step_frames(2, 0.016).unwrap();
+        let app = state.borrow();
+        assert_eq!(app.notice.as_deref(), Some("Code copied"));
+        assert_eq!(app.open_doc().editor.doc().body_text(), src);
+    }
+
+    #[test]
+    fn empty_workspace_opens_without_creating_a_note() {
+        let app = empty_test_app();
+        assert!(app.open.is_none());
+        assert!(app.current_doc_id().is_none());
+        assert!(app.save_state().is_none());
+        assert!(app.docs.is_empty());
+        assert!(app.store.list_documents().unwrap().is_empty());
+        assert!(app.canvas_caret().is_none());
+        assert!(app.canvas_signature().is_none());
+
+        // Even a read-only empty workspace opens cleanly because startup
+        // never synthesizes a document.
+        let store = Store::open_memory().unwrap();
+        store
+            .conn()
+            .execute_batch("PRAGMA query_only = ON")
+            .unwrap();
+        let ro = App::new(store).unwrap();
+        assert!(ro.open.is_none());
+        assert!(ro.docs.is_empty());
+    }
+
+    #[test]
+    fn empty_workspace_has_no_blink_or_autosave_wakeups() {
+        let mut app = empty_test_app();
+        assert_eq!(app.next_wake_ms(false), None);
+        assert!(app.autosave_remaining().is_none());
+        // save_now and finish_saving are clean no-ops with no open note.
+        app.save_now();
+        assert!(app.finish_saving().is_ok());
+        assert!(app.open.is_none());
+    }
+
+    #[test]
+    fn empty_workspace_accepts_global_shortcuts_and_ignores_editor_input() {
+        let mut app = empty_test_app();
+        let mut ui = portico_ui::Ui::headless().unwrap();
+
+        // Typing and editor shortcuts without an open note must be harmless no-ops.
+        let mut typing = Input::new((800., 600.), 0.016);
+        typing
+            .set_text("hello")
+            .push_key(key::BACKSPACE, true, false)
+            .push_key(key::RETURN, true, false);
+        ui.frame(&typing, |f| app.consume_input(f, &typing));
+        assert!(app.open.is_none());
+        assert!(app.store.list_documents().unwrap().is_empty());
+        assert!(!app.insert_image_pick());
+
+        // Ctrl+N still works globally and creates/opens a real note.
+        let mut new_note = Input::new((800., 600.), 0.016);
+        new_note
+            .set_mods(mods::CTRL)
+            .push_key(key::char('n'), true, false);
+        ui.frame(&new_note, |f| app.consume_input(f, &new_note));
+        assert!(app.open.is_some());
+        assert_eq!(app.docs.len(), 1);
     }
 
     #[test]
     fn continuous_edits_save_at_the_dirty_age_limit() {
         let mut app = test_app();
         app.apply_command(Command::InsertText { text: "A".into() });
-        app.dirty_since = Some(Instant::now() - MAX_DIRTY_AGE);
+        app.open_doc_mut().dirty_since = Some(Instant::now() - MAX_DIRTY_AGE);
         app.apply_command(Command::InsertText { text: "B".into() });
         assert_eq!(app.next_wake_ms(false), Some(1));
         app.maybe_autosave();
-        assert_eq!(app.save_state, SaveState::Saved);
-        assert_eq!(app.dirty_since, None);
+        assert_eq!(app.save_state(), Some(SaveState::Saved));
+        assert_eq!(app.open_doc().dirty_since, None);
         let loaded = app
             .store
-            .load_document(app.editor.doc().id)
+            .load_document(app.open_doc().id())
             .unwrap()
             .unwrap();
         assert_eq!(loaded.body_text(), "AB");
-        assert_eq!(loaded.base_version, app.editor.doc().base_version);
+        assert_eq!(
+            loaded.base_version,
+            app.open_doc().editor.doc().base_version
+        );
     }
 
     #[test]
@@ -1888,21 +2325,21 @@ mod tests {
         app.apply_command(Command::SplitBlock {
             continue_markers: false,
         });
-        let next = app.editor.doc().next_block_id();
+        let next = app.open_doc().editor.doc().next_block_id();
         app.flush_if_dirty().unwrap();
         app.undo();
-        assert_eq!(app.editor.doc().next_block_id(), next);
+        assert_eq!(app.open_doc().editor.doc().next_block_id(), next);
         app.flush_if_dirty().unwrap();
         app.redo();
         app.flush_if_dirty().unwrap();
         let loaded = app
             .store
-            .load_document(app.editor.doc().id)
+            .load_document(app.open_doc().id())
             .unwrap()
             .unwrap();
         assert_eq!(loaded.base_version, 3);
         assert_eq!(loaded.next_block_id(), next);
-        assert_eq!(loaded.blocks, app.editor.doc().blocks);
+        assert_eq!(loaded.blocks, app.open_doc().editor.doc().blocks);
     }
 
     #[test]
@@ -1910,7 +2347,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("notes.sqlite");
         let mut app = App::new(Store::create(&db).unwrap()).unwrap();
-        let id = app.editor.doc().id;
+        app.new_document();
+        let id = app.open_doc().id();
         let mut other = app.store.load_document(id).unwrap().unwrap();
         other.blocks[0].text = "stored".into();
         app.store.save_document(&other).unwrap();
@@ -1918,8 +2356,8 @@ mod tests {
             text: "unsaved".into(),
         });
         app.new_document();
-        assert_eq!(app.current_doc_id, Some(id));
-        assert_eq!(app.save_state, SaveState::Error);
+        assert_eq!(app.current_doc_id(), Some(id));
+        assert_eq!(app.save_state(), Some(SaveState::Error));
         assert!(app.autosave_remaining().is_none());
         let error = app.finish_saving().unwrap_err();
         let recovery_dir = recovery_dirs(&app.store).remove(0);
@@ -1934,7 +2372,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(draft).unwrap(), "unsaved");
         drop(app);
         let reopened = App::new(Store::open_existing(&db).unwrap()).unwrap();
-        assert_eq!(reopened.editor.doc().body_text(), "stored");
+        assert_eq!(reopened.open_doc().editor.doc().body_text(), "stored");
         assert!(
             reopened
                 .notice
@@ -1950,7 +2388,7 @@ mod tests {
         let file = root.path().join("file");
         std::fs::write(&file, b"untouched").unwrap();
         let dirs = [file.clone(), root.path().join("fallback")];
-        let copy = write_recovery_copy(&app.store, app.editor.doc(), &dirs).unwrap();
+        let copy = write_recovery_copy(&app.store, app.open_doc().editor.doc(), &dirs).unwrap();
         assert!(copy.starts_with(&dirs[1]));
         assert_eq!(std::fs::read(file).unwrap(), b"untouched");
     }
@@ -1960,7 +2398,7 @@ mod tests {
         let app = test_app();
         let root = tempfile::tempdir().unwrap();
         let dirs = [root.path().join("recovery")];
-        let mut draft = app.editor.doc().clone();
+        let mut draft = app.open_doc().editor.doc().clone();
         let hash = app
             .store
             .put_blob(b"image", "image/png", None)
@@ -1985,7 +2423,7 @@ mod tests {
     #[test]
     fn an_export_of_the_open_note_includes_unsaved_changes() {
         let mut app = test_app();
-        let id = app.editor.doc().id;
+        let id = app.open_doc().id();
         app.apply_command(Command::InsertText {
             text: "unsaved".into(),
         });
@@ -1997,7 +2435,7 @@ mod tests {
         };
         app.apply_pending();
         assert!(std::fs::read_to_string(path).unwrap().contains("unsaved"));
-        assert_eq!(app.save_state, SaveState::Modified);
+        assert_eq!(app.save_state(), Some(SaveState::Modified));
         assert!(
             app.store
                 .load_document(id)
@@ -2024,18 +2462,28 @@ mod tests {
     #[test]
     fn escape_dismisses_delete_dialog_without_touching_the_note() {
         let mut app = test_app();
-        let id = app.current_doc_id.unwrap();
+        let id = app.current_doc_id().unwrap();
         app.trash_note(id);
         app.sidebar = Sidebar::Trash;
-        app.confirm_delete = Some(id);
-        let mut ui = optics_ui::Ui::headless().unwrap();
+        app.confirm_delete = Some(ConfirmDelete::Note(id));
+        let mut ui = portico_ui::Ui::headless().unwrap();
         app.icons = ChromeIcons::register(&mut ui);
         let mut input = Input::new((800., 600.), 0.016);
         for _ in 0..2 {
             ui.frame(&input, |f| chrome::build(f, &mut app));
         }
-        assert_eq!(app.confirm_delete, Some(id));
+        assert_eq!(app.confirm_delete, Some(ConfirmDelete::Note(id)));
         input.push_key(key::ESCAPE, true, false);
+        ui.frame(&input, |f| app.consume_input(f, &input));
+        assert!(app.confirm_delete.is_none());
+        assert_eq!(app.store.list_trashed().unwrap()[0].id, id);
+
+        app.confirm_delete = Some(ConfirmDelete::EmptyTrash);
+        let idle = Input::new((800., 600.), 0.016);
+        for _ in 0..2 {
+            ui.frame(&idle, |f| chrome::build(f, &mut app));
+        }
+        assert_eq!(app.confirm_delete, Some(ConfirmDelete::EmptyTrash));
         ui.frame(&input, |f| app.consume_input(f, &input));
         assert!(app.confirm_delete.is_none());
         assert_eq!(app.store.list_trashed().unwrap()[0].id, id);
@@ -2043,19 +2491,17 @@ mod tests {
 
     #[test]
     fn search_shortcut_focuses_field_and_settings_leave_note_untouched() {
-        use optics_app::{HeadlessApp, HeadlessConfig};
+        use portico_app::{HeadlessApp, HeadlessConfig};
         let state = RefCell::new(test_app());
         let mut host = HeadlessApp::builder(
             Config::new("Terse").unwrap().size(980, 700),
             HeadlessConfig::cpu(),
         )
-        .on_start(|host| {
+        .on_start(|mut host| {
             let mut app = state.borrow_mut();
-            app.icons = ChromeIcons::register(&mut host.ui());
-            app.ui = Some(host.ui());
+            app.icons = ChromeIcons::register(host.ui());
             true
         })
-        .on_stop(|_| state.borrow_mut().ui = None)
         .start(|f, i| {
             let mut app = state.borrow_mut();
             app.consume_input(f, i);
@@ -2063,24 +2509,90 @@ mod tests {
         })
         .unwrap();
         host.step_frames(2, 0.016).unwrap();
-        host.press_key(b'f' as i32, mods::CTRL).unwrap();
+        host.press_key(key::char('f'), mods::CTRL).unwrap();
         host.step_frames(2, 0.016).unwrap();
         assert!(state.borrow().search_focused);
         host.type_text("sunrise").unwrap();
         host.step_frames(2, 0.016).unwrap();
         assert_eq!(state.borrow().search_buf.as_str(), "sunrise");
-        host.press_key(b',' as i32, mods::CTRL).unwrap();
+        host.press_key(key::char(','), mods::CTRL).unwrap();
         host.step_frames(2, 0.016).unwrap();
         assert!(state.borrow().settings_open);
-        host.click(optics_ui::A11yRole::Button, "+").unwrap();
+        let larger = state.borrow().settings.font_size + 1.;
+        host.click(portico_ui::A11yRole::Button, "+").unwrap();
         host.step_frames(2, 0.016).unwrap();
-        assert_eq!(state.borrow().settings.font_size, 18.);
-        assert_eq!(state.borrow().store.load_settings().unwrap().font_size, 18.);
+        assert_eq!(state.borrow().settings.font_size, larger);
+        assert_eq!(
+            state.borrow().store.load_settings().unwrap().font_size,
+            larger
+        );
         host.type_text("ignored").unwrap();
         host.press_key(key::ESCAPE, 0).unwrap();
         host.step_frames(2, 0.016).unwrap();
         assert!(!state.borrow().settings_open);
-        assert!(state.borrow().editor.doc().body_text().is_empty());
+        assert!(
+            state
+                .borrow()
+                .open_doc()
+                .editor
+                .doc()
+                .body_text()
+                .is_empty()
+        );
+
+        // Refocus search, then Escape returns to Notes and shifts focus back to editor.
+        host.press_key(key::char('f'), mods::CTRL).unwrap();
+        host.step_frames(2, 0.016).unwrap();
+        assert!(state.borrow().search_focused);
+        host.press_key(key::ESCAPE, 0).unwrap();
+        host.step_frames(2, 0.016).unwrap();
+        assert_eq!(state.borrow().sidebar, Sidebar::Notes);
+        assert!(!state.borrow().search_focused);
+    }
+
+    #[test]
+    fn command_palette_opens_with_ctrl_k_and_executes_command() {
+        use portico_app::{HeadlessApp, HeadlessConfig};
+        let state = RefCell::new(test_app());
+        let initial_dark = state.borrow().dark;
+        let mut host = HeadlessApp::builder(
+            Config::new("Terse").unwrap().size(980, 700),
+            HeadlessConfig::cpu(),
+        )
+        .on_start(|mut host| {
+            let mut app = state.borrow_mut();
+            app.icons = ChromeIcons::register(host.ui());
+            true
+        })
+        .start(|f, i| {
+            let mut app = state.borrow_mut();
+            app.consume_input(f, i);
+            chrome::build(f, &mut app);
+        })
+        .unwrap();
+
+        host.step_frames(2, 0.016).unwrap();
+        host.press_key(key::char('k'), mods::CTRL).unwrap();
+        host.step_frames(2, 0.016).unwrap();
+        assert!(state.borrow().palette_open);
+
+        host.type_text("Toggle theme").unwrap();
+        host.step_frames(2, 0.016).unwrap();
+        host.press_key(key::RETURN, 0).unwrap();
+        host.step_frames(2, 0.016).unwrap();
+
+        assert!(!state.borrow().palette_open);
+        assert_ne!(state.borrow().dark, initial_dark);
+        assert!(
+            state
+                .borrow()
+                .open_doc()
+                .editor
+                .doc()
+                .body_text()
+                .is_empty(),
+            "palette typing must never leak into the editor"
+        );
     }
 
     #[test]
@@ -2097,23 +2609,23 @@ mod tests {
         let mut app = App::new_for_test(app.store);
         assert_eq!(app.settings, settings);
         assert!(!app.sidebar_open);
-        app.editor.insert_text("- apples");
-        let mut ui = optics_ui::Ui::headless().unwrap();
+        app.open_doc_mut().editor.insert_text("- apples");
+        let mut ui = portico_ui::Ui::headless().unwrap();
         let mut input = Input::new((980., 700.), 0.016);
         input.push_key(key::RETURN, true, false);
         ui.frame(&input, |f| app.consume_input(f, &input));
-        assert_eq!(app.editor.doc().body_text(), "- apples\n");
+        assert_eq!(app.open_doc().editor.doc().body_text(), "- apples\n");
         app.undo();
-        assert_eq!(app.editor.doc().body_text(), "- apples");
+        assert_eq!(app.open_doc().editor.doc().body_text(), "- apples");
         app.redo();
-        assert_eq!(app.editor.doc().body_text(), "- apples\n");
+        assert_eq!(app.open_doc().editor.doc().body_text(), "- apples\n");
     }
 
     #[test]
     fn sidebar_search_owns_typing_and_deletion() {
         let mut app = test_app();
-        let mut ui = optics_ui::Ui::headless().unwrap();
-        app.editor.insert_text("draft");
+        let mut ui = portico_ui::Ui::headless().unwrap();
+        app.open_doc_mut().editor.insert_text("draft");
         app.search_focused = true;
         assert!(app.canvas_caret().is_none());
         let mut input = Input::new((800., 600.), 0.016);
@@ -2121,13 +2633,13 @@ mod tests {
             .set_text("search")
             .push_key(key::BACKSPACE, true, false);
         ui.frame(&input, |f| app.consume_input(f, &input));
-        assert_eq!(app.editor.doc().body_text(), "draft");
+        assert_eq!(app.open_doc().editor.doc().body_text(), "draft");
     }
 
     #[test]
     fn sidebar_search_tracks_notes_and_trash_across_restart() {
         let mut app = test_app();
-        let id = app.current_doc_id.unwrap();
+        let id = app.current_doc_id().unwrap();
         app.apply_command(Command::InsertText {
             text: "Springtime".into(),
         });
@@ -2155,25 +2667,25 @@ mod tests {
     #[test]
     fn shift_up_after_list_continuation_preserves_anchor_before_layout() {
         let mut app = test_app();
-        app.editor.insert_text("- sdfads");
-        let first = app.editor.caret().block;
-        app.editor.split_block();
-        let anchor = app.editor.caret();
+        app.open_doc_mut().editor.insert_text("- sdfads");
+        let first = app.open_doc().editor.caret().block;
+        app.open_doc_mut().editor.split_block();
+        let anchor = app.open_doc().editor.caret();
         assert_eq!(anchor.offset, 2);
         app.move_vertical(true, true);
-        assert_eq!(app.editor.selection().anchor, anchor);
+        assert_eq!(app.open_doc().editor.selection().anchor, anchor);
         assert_eq!(
-            app.editor.caret(),
+            app.open_doc().editor.caret(),
             terse_editor::editor::Position::new(first, 2)
         );
         app.move_vertical(false, true);
-        assert_eq!(app.editor.selection(), Selection::caret(anchor));
+        assert_eq!(app.open_doc().editor.selection(), Selection::caret(anchor));
     }
 
     /// The full note-deletion lifecycle against a real (in-memory) store:
     /// trash removes the note from the list and swaps in a replacement
-    /// editor target; restore brings it back; delete-forever needs the
-    /// trashed status and removes it for good.
+    /// editor target when another note exists; restore brings it back;
+    /// delete-forever needs the trashed status and removes it for good.
     #[test]
     fn trash_restore_delete_forever_lifecycle() {
         let mut app = test_app();
@@ -2182,13 +2694,13 @@ mod tests {
         assert!(app.docs.len() >= 2);
 
         // Trash the newest note (the one the editor holds).
-        let victim = app.current_doc_id.unwrap();
+        let victim = app.current_doc_id().unwrap();
         app.trash_note(victim);
         assert!(!app.docs.iter().any(|d| DocId(d.id.0) == victim));
         assert_eq!(app.trashed.len(), 1);
         // The editor never keeps the trashed note open.
-        assert_ne!(app.current_doc_id, Some(victim));
-        assert_eq!(app.save_state, SaveState::Saved);
+        assert_ne!(app.current_doc_id(), Some(victim));
+        assert_eq!(app.save_state(), Some(SaveState::Saved));
 
         // Restore: back in the active list, out of the trash.
         app.restore_note(victim);
@@ -2208,95 +2720,152 @@ mod tests {
             app.store.load_document(victim).unwrap().is_none(),
             "rows are gone (cascade), not just hidden"
         );
+
+        // Trash multiple notes then empty trash: all trashed gone, active kept.
+        app.new_document();
+        let t1 = app.current_doc_id().unwrap();
+        app.trash_note(t1);
+        app.new_document();
+        let t2 = app.current_doc_id().unwrap();
+        app.trash_note(t2);
+        let active_count = app.docs.len();
+        assert_eq!(app.trashed.len(), 2);
+        app.empty_trash();
+        assert!(app.trashed.is_empty());
+        assert_eq!(app.docs.len(), active_count);
+        assert!(app.store.load_document(t1).unwrap().is_none());
+        assert!(app.store.load_document(t2).unwrap().is_none());
     }
 
     #[test]
     fn a_stale_open_request_cannot_install_a_trash_preview() {
         let mut app = test_app();
-        let removed = app.editor.doc().id;
+        app.new_document();
+        let removed = app.open_doc().id();
         app.trash_note(removed);
-        let replacement = app.editor.doc().id;
+        let replacement = app.open_doc().id();
         app.apply_command(Command::InsertText {
             text: "keep".into(),
         });
         app.open_document(removed);
-        assert_eq!(app.current_doc_id, Some(replacement));
-        assert_eq!(app.editor.doc().body_text(), "keep");
-        assert!(app.history.can_undo());
+        assert_eq!(app.current_doc_id(), Some(replacement));
+        assert_eq!(app.open_doc().editor.doc().body_text(), "keep");
+        assert!(app.open_doc().history.can_undo());
         assert_eq!(app.store.list_trashed().unwrap()[0].id, removed);
         app.restore_note(removed);
         app.open_document(removed);
-        assert_eq!(app.current_doc_id, Some(removed));
-        assert!(!app.history.can_undo());
+        assert_eq!(app.current_doc_id(), Some(removed));
+        assert!(!app.open_doc().history.can_undo());
     }
 
     #[test]
     fn failed_replacement_keeps_the_active_draft_and_rolls_back_the_trash() {
         let mut app = test_app();
-        let original = app.editor.doc().id;
+        let neighbor = app.open_doc().id();
+        app.new_document();
+        let original = app.open_doc().id();
         app.apply_command(Command::InsertText {
             text: "stored".into(),
         });
         app.flush_if_dirty().unwrap();
-        let version = app.editor.doc().base_version;
+        let version = app.open_doc().editor.doc().base_version;
         app.apply_command(Command::InsertText {
             text: " edit".into(),
         });
+        // Corrupt the replacement neighbor's blocks so loading it fails inside
+        // the same transaction that saves and trashes `original`.
         app.store
             .conn()
-            .execute_batch(
-                "CREATE TRIGGER no_replacement BEFORE INSERT ON documents
-             BEGIN SELECT RAISE(ABORT, 'could not allocate a note'); END;",
-            )
+            .execute("DELETE FROM blocks WHERE document_id = ?1", [neighbor.0])
             .unwrap();
 
         app.trash_note(original);
-        assert_eq!(app.current_doc_id, Some(original));
-        assert_eq!(app.editor.doc().body_text(), "stored edit");
-        assert_eq!(app.save_state, SaveState::Modified);
+        assert_eq!(app.current_doc_id(), Some(original));
+        assert_eq!(app.open_doc().editor.doc().body_text(), "stored edit");
+        assert_eq!(app.save_state(), Some(SaveState::Modified));
         assert!(app.notice.as_deref().unwrap().contains("Could not trash"));
         assert!(app.store.list_trashed().unwrap().is_empty());
-        assert_eq!(app.store.list_documents().unwrap()[0].id, original);
+        assert!(
+            app.store
+                .list_documents()
+                .unwrap()
+                .iter()
+                .any(|d| d.id == original)
+        );
         assert_eq!(app.store.search_documents("stored").unwrap().len(), 1);
         let persisted = app.store.load_document(original).unwrap().unwrap();
         assert_eq!(persisted.base_version, version);
         assert_eq!(persisted.body_text(), "stored");
 
+        // Once the neighbor is valid again, trashing `original` commits both
+        // its final edit and the lifecycle change and opens `neighbor`.
         app.store
             .conn()
-            .execute_batch("DROP TRIGGER no_replacement")
+            .execute(
+                "INSERT INTO blocks (document_id, id, ord, text, revision) VALUES (?1, 1, 0, 'neighbor', 0)",
+                [neighbor.0],
+            )
             .unwrap();
         app.trash_note(original);
-        assert_ne!(app.current_doc_id, Some(original));
-        assert_eq!(app.save_state, SaveState::Saved);
+        assert_eq!(app.current_doc_id(), Some(neighbor));
+        assert_eq!(app.open_doc().editor.doc().body_text(), "neighbor");
+        assert_eq!(app.save_state(), Some(SaveState::Saved));
         let trashed = app.store.load_document(original).unwrap().unwrap();
         assert_eq!(trashed.body_text(), "stored edit");
         assert_eq!(trashed.base_version, version + 2);
         assert_eq!(app.store.list_trashed().unwrap()[0].id, original);
     }
 
-    /// Trashing the last remaining note seeds a fresh one so the editor is
-    /// never left without a document.
+    /// Trashing the last remaining note saves its pending edits, moves it to
+    /// Trash, and leaves the workspace cleanly empty without synthesizing a
+    /// blank replacement.
     #[test]
-    fn trashing_last_note_seeds_a_fresh_one() {
+    fn trashing_last_note_leaves_empty_workspace() {
         let mut app = test_app();
-        let only = app.current_doc_id.unwrap();
-        // Empty the workspace down to this one note.
-        for d in app.docs.clone() {
-            let id = DocId(d.id.0);
-            if id != only {
-                app.trash_note(id);
-            }
-        }
+        let only = app.current_doc_id().unwrap();
+        app.apply_command(Command::InsertText {
+            text: "last note".into(),
+        });
         assert_eq!(app.docs.len(), 1);
 
         app.trash_note(only);
-        assert!(app.trashed.iter().any(|d| DocId(d.id.0) == only));
-        // A replacement exists immediately.
+        assert!(app.trashed.iter().any(|d| d.id == only));
+        assert!(app.docs.is_empty());
+        assert!(app.open.is_none());
+        assert!(app.current_doc_id().is_none());
+        assert!(app.save_state().is_none());
+        assert!(app.store.list_documents().unwrap().is_empty());
+        assert_eq!(
+            app.store.load_document(only).unwrap().unwrap().body_text(),
+            "last note"
+        );
+
+        // Reopening the emptied workspace stays empty.
+        let reopened = App::new_for_test(app.store);
+        assert!(reopened.open.is_none());
+        assert!(reopened.docs.is_empty());
+        assert_eq!(reopened.trashed.len(), 1);
+    }
+
+    /// Restoring a trashed note into an empty workspace opens it in the editor
+    /// while leaving the sidebar view untouched.
+    #[test]
+    fn restoring_note_into_empty_workspace_opens_it() {
+        let mut app = test_app();
+        let id = app.current_doc_id().unwrap();
+        app.apply_command(Command::InsertText {
+            text: "comeback".into(),
+        });
+        app.trash_note(id);
+        assert!(app.open.is_none());
+
+        app.sidebar = Sidebar::Trash;
+        app.restore_note(id);
+        assert_eq!(app.sidebar, Sidebar::Trash);
+        assert_eq!(app.current_doc_id(), Some(id));
+        assert_eq!(app.open_doc().editor.doc().body_text(), "comeback");
         assert_eq!(app.docs.len(), 1);
-        let fresh = app.current_doc_id.unwrap();
-        assert_ne!(fresh, only);
-        assert_eq!(app.save_state, SaveState::Saved);
+        assert!(app.trashed.is_empty());
     }
 
     /// Edits survive a failed flush: the document switch aborts and the
@@ -2305,20 +2874,23 @@ mod tests {
     fn failed_flush_aborts_document_switch() {
         let mut app = test_app();
         app.new_document();
-        let original_id = app.current_doc_id.unwrap();
+        let original_id = app.current_doc_id().unwrap();
         app.apply_command(Command::InsertText {
             text: "keep me".into(),
         });
-        assert_eq!(app.save_state, SaveState::Modified);
+        assert_eq!(app.save_state(), Some(SaveState::Modified));
 
-        // An unrelated active id must never redirect writes to another note.
-        app.current_doc_id = Some(DocId(1_000_000));
+        // Block writes so flushing before creating a new note fails.
+        app.store
+            .conn()
+            .execute_batch("PRAGMA query_only = ON")
+            .unwrap();
         app.new_document();
 
         // Switch aborted: same editor, same doc id, error surfaced.
-        assert_eq!(app.current_doc_id, Some(DocId(1_000_000)));
-        assert_eq!(app.save_state, SaveState::Error);
-        assert!(app.editor.doc().body_text().contains("keep me"));
+        assert_eq!(app.current_doc_id(), Some(original_id));
+        assert_eq!(app.save_state(), Some(SaveState::Error));
+        assert!(app.open_doc().editor.doc().body_text().contains("keep me"));
         assert!(
             app.notice
                 .as_deref()
@@ -2326,9 +2898,12 @@ mod tests {
         );
 
         // The store is healthy again: the buffer flushes, nothing lost.
-        app.current_doc_id = Some(original_id);
+        app.store
+            .conn()
+            .execute_batch("PRAGMA query_only = OFF")
+            .unwrap();
         assert!(app.flush_if_dirty().is_ok());
-        assert_eq!(app.save_state, SaveState::Saved);
+        assert_eq!(app.save_state(), Some(SaveState::Saved));
         let saved = app.store.load_document(original_id).unwrap().unwrap();
         assert!(saved.body_text().contains("keep me"));
     }
@@ -2340,27 +2915,29 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("locked.sqlite");
         let mut app = App::new(Store::create(&path).unwrap()).unwrap();
-        let original_id = app.editor.doc().id;
+        app.new_document();
+        let original_id = app.open_doc().id();
         app.apply_command(Command::InsertText {
             text: "retry me".into(),
         });
         app.store.conn().busy_timeout(Duration::ZERO).unwrap();
         let other = rusqlite::Connection::open(&path).unwrap();
         other.execute_batch("BEGIN IMMEDIATE").unwrap();
-        app.last_edit_at = Some(Instant::now() - Duration::from_secs(2));
+        app.open_doc_mut().last_edit_at = Some(Instant::now() - Duration::from_secs(2));
         app.maybe_autosave();
-        assert_eq!(app.save_state, SaveState::Error);
+        assert_eq!(app.save_state(), Some(SaveState::Error));
 
         // Within the backoff window there is no immediate retry...
         app.maybe_autosave();
-        assert_eq!(app.save_state, SaveState::Error);
+        assert_eq!(app.save_state(), Some(SaveState::Error));
 
         // ...but after it (and with a healthy store) the retry lands.
         assert!(app.autosave_remaining().is_some());
         other.execute_batch("ROLLBACK").unwrap();
-        app.last_save_attempt = Some(Instant::now() - SAVE_RETRY_DELAY - Duration::from_millis(50));
+        app.open_doc_mut().last_save_attempt =
+            Some(Instant::now() - SAVE_RETRY_DELAY - Duration::from_millis(50));
         app.maybe_autosave();
-        assert_eq!(app.save_state, SaveState::Saved);
+        assert_eq!(app.save_state(), Some(SaveState::Saved));
         let saved = app.store.load_document(original_id).unwrap().unwrap();
         assert!(saved.body_text().contains("retry me"));
     }
@@ -2373,42 +2950,46 @@ mod tests {
     fn canvas_signature_covers_every_way_the_document_changes() {
         let mut app = test_app();
         app.new_document();
-        let mut last = app.canvas_signature();
+        let mut last = app.canvas_signature().unwrap();
 
         // Typing.
         app.apply_command(Command::InsertText {
             text: "alpha".into(),
         });
-        let after_typing = app.canvas_signature();
+        let after_typing = app.canvas_signature().unwrap();
         assert_ne!(after_typing, last, "typing must change the signature");
         last = after_typing;
 
         // Deleting.
         app.apply_command(Command::Backspace);
-        let after_delete = app.canvas_signature();
+        let after_delete = app.canvas_signature().unwrap();
         assert_ne!(after_delete, last, "deleting must change the signature");
         last = after_delete;
 
         // Undo and redo reach the document directly, not via apply_command.
         app.undo();
-        let after_undo = app.canvas_signature();
+        let after_undo = app.canvas_signature().unwrap();
         assert_ne!(after_undo, last, "undo must change the signature");
         last = after_undo;
         app.redo();
-        let after_redo = app.canvas_signature();
+        let after_redo = app.canvas_signature().unwrap();
         assert_ne!(after_redo, last, "redo must change the signature");
         last = after_redo;
 
         // Caret motion alone changes the painted caret position.
         app.move_focus(Dir::Left, false, false);
-        assert_ne!(app.canvas_signature(), last, "caret motion must be visible");
+        assert_ne!(
+            app.canvas_signature().unwrap(),
+            last,
+            "caret motion must be visible"
+        );
 
         // Scrolling changes which text is under the viewport. `scroll_by`
         // subtracts from the offset, so scrolling down needs a negative delta.
-        let before_scroll = app.canvas_signature();
-        app.editor_view.scroll_by(-32.0);
+        let before_scroll = app.canvas_signature().unwrap();
+        app.open_doc_mut().view.scroll_by(-32.0);
         assert_ne!(
-            app.canvas_signature(),
+            app.canvas_signature().unwrap(),
             before_scroll,
             "scroll must be visible"
         );
@@ -2424,33 +3005,32 @@ mod tests {
         app.apply_command(Command::InsertText {
             text: "stable".into(),
         });
-        let baseline = app.canvas_signature();
+        let baseline = app.canvas_signature().unwrap();
         // Repeat the read: the signature must be a pure function of state.
-        assert_eq!(baseline, app.canvas_signature());
+        assert_eq!(baseline, app.canvas_signature().unwrap());
         // Reading the document, listing docs, or checking save state must not
         // perturb it — they are not canvas inputs.
         let _ = app.store.list_documents();
-        let _ = app.editor.doc().body_text();
-        assert_eq!(baseline, app.canvas_signature());
+        let _ = app.open_doc().editor.doc().body_text();
+        assert_eq!(baseline, app.canvas_signature().unwrap());
     }
 
-    /// A caret that blinks must reach the signature, because the blink changes
-    /// two pixels of accent. This is the property that keeps the caret visible
-    /// *without* a permanently-true dirty flag.
+    /// Blink changes the painted stroke while leaving its IME anchor intact.
+    /// Its phase must therefore reach the display-list signature.
     #[test]
     fn canvas_signature_tracks_the_caret_phase() {
         let mut app = test_app();
         app.new_document();
         // Two signatures one blink half-cycle apart must differ: the caret is
         // either painted or not.
-        let first = app.canvas_signature();
-        app.editor_view.reset_blink();
+        let first = app.canvas_signature().unwrap();
+        app.open_doc_mut().view.reset_blink();
         // `reset_blink` pins the phase visible, so re-reading is stable...
-        assert_eq!(first, app.canvas_signature());
+        assert_eq!(first, app.canvas_signature().unwrap());
         // ...and the composed caret (after an edit) is a different value from
         // the hidden one, which is what the signature hashes.
         app.apply_command(Command::InsertText { text: "x".into() });
-        assert_ne!(first, app.canvas_signature());
+        assert_ne!(first, app.canvas_signature().unwrap());
     }
 
     /// The blink must be visible as a *phase*, not as a permanent difference:
@@ -2465,9 +3045,9 @@ mod tests {
 
         // Same phase, repeated reads: stable. A permanently-changing signature
         // here would mean the canvas repaints with no visible cause.
-        app.editor_view.reset_blink();
-        let on = app.canvas_signature();
-        assert_eq!(on, app.canvas_signature());
+        app.open_doc_mut().view.reset_blink();
+        let on = app.canvas_signature().unwrap();
+        assert_eq!(on, app.canvas_signature().unwrap());
         assert!(
             app.canvas_caret().is_some(),
             "a fresh blink is in its visible half"
@@ -2476,7 +3056,7 @@ mod tests {
         // Wait past the half-cycle: the phase flips, so the painted caret
         // disappears and the signature must move.
         std::thread::sleep(std::time::Duration::from_millis(560));
-        let off = app.canvas_signature();
+        let off = app.canvas_signature().unwrap();
         assert_ne!(on, off, "a blink flip must change the signature");
         assert!(
             app.canvas_caret().is_none(),
@@ -2493,31 +3073,59 @@ mod tests {
         app.apply_command(Command::InsertText {
             text: "alpha beta gamma".into(),
         });
-        assert_eq!(app.editor.doc().blocks[0].text, "alpha beta gamma");
-        assert_eq!(app.editor.caret().offset, 16);
+        assert_eq!(
+            app.open_doc().editor.doc().blocks[0].text,
+            "alpha beta gamma"
+        );
+        assert_eq!(app.open_doc().editor.caret().offset, 16);
 
         // Word backspace: removes "gamma"
         app.apply_command(Command::BackspaceWord);
-        assert_eq!(app.editor.doc().blocks[0].text, "alpha beta ");
-        assert_eq!(app.editor.caret().offset, 11);
+        assert_eq!(app.open_doc().editor.doc().blocks[0].text, "alpha beta ");
+        assert_eq!(app.open_doc().editor.caret().offset, 11);
 
         // Word move left: jumps to "beta" (offset 6)
         app.move_focus(Dir::Left, false, true);
-        assert_eq!(app.editor.caret().offset, 6);
+        assert_eq!(app.open_doc().editor.caret().offset, 6);
 
         // Word move left with extend: selects "alpha " from anchor 6 to focus 0
         app.move_focus(Dir::Left, true, true);
-        assert_eq!(app.editor.selection().anchor.offset, 6);
-        assert_eq!(app.editor.selection().focus.offset, 0);
+        assert_eq!(app.open_doc().editor.selection().anchor.offset, 6);
+        assert_eq!(app.open_doc().editor.selection().focus.offset, 0);
 
         // Collapse to start
-        app.editor.collapse();
-        assert_eq!(app.editor.caret().offset, 0);
+        app.open_doc_mut().editor.collapse();
+        assert_eq!(app.open_doc().editor.caret().offset, 0);
 
         // Word delete forward: removes "alpha"
         app.apply_command(Command::DeleteWord);
-        assert_eq!(app.editor.doc().blocks[0].text, " beta ");
-        assert_eq!(app.editor.caret().offset, 0);
+        assert_eq!(app.open_doc().editor.doc().blocks[0].text, " beta ");
+        assert_eq!(app.open_doc().editor.caret().offset, 0);
+    }
+
+    #[test]
+    fn cut_and_undo_restore_both_kinds_of_break_and_the_selection() {
+        let mut app = test_app();
+        let mut ui = portico_ui::Ui::headless().unwrap();
+        ui.frame(&Input::new((640., 480.), 0.016), |frame| {
+            let conv = frame.key_convention();
+            for (text, shift) in [("one", true), ("two", false)] {
+                app.apply_command(Command::InsertText { text: text.into() });
+                app.handle_key(frame, conv, key::RETURN, false, shift, false);
+            }
+            app.apply_command(Command::InsertText { text: "三".into() });
+            app.handle_key(frame, conv, key::char('a'), true, false, false);
+            assert_eq!(app.selection_text().as_deref(), Some("one\ntwo\n三"));
+            let original = app.open_doc().editor.doc().blocks.clone();
+            assert_eq!(original.len(), 2);
+            assert_eq!(original[0].text, "one\ntwo");
+            let selection = app.open_doc().editor.selection();
+            app.handle_key(frame, conv, key::char('x'), true, false, false);
+            assert_eq!(app.open_doc().editor.doc().body_text(), "");
+            app.undo();
+            assert_eq!(app.open_doc().editor.doc().blocks, original);
+            assert_eq!(app.open_doc().editor.selection(), selection);
+        });
     }
 
     #[test]
@@ -2532,27 +3140,69 @@ mod tests {
         app.apply_command(Command::InsertText {
             text: "中文".into(),
         });
-        let mut ui = optics_ui::Ui::headless().unwrap();
+        let mut ui = portico_ui::Ui::headless().unwrap();
         ui.frame(&Input::new((640., 480.), 0.016), |frame| {
-            app.handle_key(frame, b'a' as i32, true, false, false);
+            let conv = frame.key_convention();
+            app.handle_key(frame, conv, key::char('a'), true, false, false);
         });
-        let original = app.editor.selection();
+        let original = app.open_doc().editor.selection();
         assert_eq!(app.selection_text().as_deref(), Some("**one**\n中文"));
         let counts = app.note_counts();
         app.apply_command(Command::InsertText { text: "x".into() });
-        assert_eq!(app.note_counts(), (1, 1));
+        assert_eq!(app.note_counts(), Some((1, 1)));
         app.undo();
-        assert_eq!(app.editor.selection(), original);
+        assert_eq!(app.open_doc().editor.selection(), original);
         assert_eq!(app.note_counts(), counts);
         app.redo();
-        assert_eq!(app.editor.doc().body_text(), "x");
-        assert_eq!(app.editor.caret().offset, 1);
+        assert_eq!(app.open_doc().editor.doc().body_text(), "x");
+        assert_eq!(app.open_doc().editor.caret().offset, 1);
+    }
+
+    #[test]
+    fn return_echo_is_one_edit_and_preserves_the_kind_of_break() {
+        let mut ui = portico_ui::Ui::headless().unwrap();
+        for shift in [false, true] {
+            let mut app = test_app();
+            let mut input = Input::new((640., 480.), 0.016);
+            input.set_text("\r\n").push_key(key::RETURN, true, false);
+            if shift {
+                input.set_mods(mods::SHIFT);
+            }
+            ui.frame(&input, |frame| app.consume_input(frame, &input));
+            let doc = app.open_doc().editor.doc();
+            assert_eq!(doc.body_text(), "\n");
+            assert_eq!(doc.len(), if shift { 1 } else { 2 });
+            app.undo();
+            assert_eq!(app.open_doc().editor.doc().body_text(), "");
+            assert!(app.open_doc().history.is_empty());
+        }
+        let mut app = test_app();
+        let mut input = Input::new((640., 480.), 0.016);
+        input.set_text("\n");
+        ui.frame(&input, |frame| app.consume_input(frame, &input));
+        assert_eq!(app.open_doc().editor.doc().body_text(), "\n");
+        assert_eq!(app.open_doc().editor.doc().len(), 1);
+    }
+
+    #[test]
+    fn navigating_back_to_the_same_caret_starts_a_new_undo_step() {
+        let mut app = test_app();
+        app.apply_command(Command::InsertText { text: "a".into() });
+        let mut ui = portico_ui::Ui::headless().unwrap();
+        let mut input = Input::new((640., 480.), 0.016);
+        input
+            .push_key(key::LEFT, true, false)
+            .push_key(key::RIGHT, true, false);
+        ui.frame(&input, |frame| app.consume_input(frame, &input));
+        app.apply_command(Command::InsertText { text: "b".into() });
+        app.undo();
+        assert_eq!(app.open_doc().editor.doc().body_text(), "a");
     }
 
     #[test]
     fn ime_commit_is_one_undo_step_and_return_does_not_split_the_block() {
         let mut app = test_app();
-        let mut ui = optics_ui::Ui::headless().unwrap();
+        let mut ui = portico_ui::Ui::headless().unwrap();
         for (text, preedit) in [("a", ""), ("", "zhong"), ("中", ""), ("b", "")] {
             let mut input = Input::new((640., 480.), 0.016);
             input
@@ -2563,27 +3213,97 @@ mod tests {
             }
             ui.frame(&input, |frame| app.consume_input(frame, &input));
         }
-        assert_eq!(app.editor.doc().body_text(), "a中b");
+        assert_eq!(app.open_doc().editor.doc().body_text(), "a中b");
         app.undo();
-        assert_eq!(app.editor.doc().body_text(), "a中");
+        assert_eq!(app.open_doc().editor.doc().body_text(), "a中");
         app.undo();
-        assert_eq!(app.editor.doc().body_text(), "a");
-        assert_eq!(app.editor.caret().offset, 1);
+        assert_eq!(app.open_doc().editor.doc().body_text(), "a");
+        assert_eq!(app.open_doc().editor.caret().offset, 1);
     }
 
     #[test]
     fn switching_documents_drops_transient_view_state() {
         let mut app = test_app();
-        let first = app.editor.doc().id;
+        let first = app.open_doc().id();
         let signature = app.canvas_signature();
-        app.editor_view.set_preedit(Some(("未提交".into(), 3)));
-        app.editor_view.scroll_by(-300.);
-        app.goal_column = Some(SourceColumn::at("abc", 2));
+        app.open_doc_mut()
+            .view
+            .set_preedit(Some(("未提交".into(), 3)));
+        app.open_doc_mut().view.scroll_by(-300.);
+        app.open_doc_mut().goal_column = Some(VerticalGoal::Source(
+            terse_editor::editor::SourceColumn::at("abc", 2),
+        ));
         app.new_document();
-        assert_ne!(app.editor.doc().id, first);
+        assert_ne!(app.open_doc().id(), first);
         assert_ne!(app.canvas_signature(), signature);
-        assert!(app.editor_view.preedit().is_none());
-        assert_eq!(app.editor_view.scroll_offset(), 0.);
-        assert!(app.goal_column.is_none());
+        assert!(app.open_doc().view.preedit().is_none());
+        assert_eq!(app.open_doc().view.scroll_offset(), 0.);
+        assert!(app.open_doc().goal_column.is_none());
+    }
+
+    #[test]
+    fn tab_indents_and_shift_tab_outdents_and_extra_mark_shortcuts_work() {
+        let mut app = test_app();
+        app.apply_command(Command::InsertText {
+            text: "- item".into(),
+        });
+        let mut ui = portico_ui::Ui::headless().unwrap();
+        ui.frame(&Input::new((640., 480.), 0.016), |frame| {
+            let conv = frame.key_convention();
+            app.handle_key(frame, conv, key::TAB, false, false, false);
+            assert_eq!(app.open_doc().editor.doc().blocks[0].text, "  - item");
+            app.handle_key(frame, conv, key::TAB, false, true, false);
+            assert_eq!(app.open_doc().editor.doc().blocks[0].text, "- item");
+        });
+
+        let id = app.open_doc().editor.doc().blocks[0].id;
+        app.open_doc_mut().editor.set_selection(Selection {
+            anchor: terse_editor::editor::Position::new(id, 2),
+            focus: terse_editor::editor::Position::new(id, 6),
+        });
+        ui.frame(&Input::new((640., 480.), 0.016), |frame| {
+            let conv = frame.key_convention();
+            app.handle_key(frame, conv, key::char('x'), true, true, false);
+            assert_eq!(app.open_doc().editor.doc().blocks[0].text, "- ~~item~~");
+            app.handle_key(frame, conv, key::char('x'), true, true, false);
+            assert_eq!(app.open_doc().editor.doc().blocks[0].text, "- item");
+            app.handle_key(frame, conv, key::char('`'), true, false, false);
+            assert_eq!(app.open_doc().editor.doc().blocks[0].text, "- `item`");
+            app.handle_key(frame, conv, key::char('`'), true, false, false);
+            app.handle_key(frame, conv, key::char('h'), true, true, false);
+            assert_eq!(app.open_doc().editor.doc().blocks[0].text, "- ==item==");
+        });
+    }
+
+    #[test]
+    fn editor_signature_tracks_all_paint_affecting_settings() {
+        let mut app = test_app();
+        let base = app.canvas_signature().unwrap();
+        app.settings.body_font = terse_store::settings::BodyFont::Serif;
+        assert_ne!(app.canvas_signature().unwrap(), base);
+        let s1 = app.canvas_signature().unwrap();
+        app.settings.line_height = 2.0;
+        assert_ne!(app.canvas_signature().unwrap(), s1);
+        let s2 = app.canvas_signature().unwrap();
+        app.settings.wide_page = true;
+        assert_ne!(app.canvas_signature().unwrap(), s2);
+        let s3 = app.canvas_signature().unwrap();
+        app.settings.compact_headings = true;
+        assert_ne!(app.canvas_signature().unwrap(), s3);
+        let s4 = app.canvas_signature().unwrap();
+        app.settings.accent_quotes = true;
+        assert_ne!(app.canvas_signature().unwrap(), s4);
+        let s5 = app.canvas_signature().unwrap();
+        app.settings.code_background = false;
+        assert_ne!(app.canvas_signature().unwrap(), s5);
+    }
+
+    #[test]
+    fn external_url_validation_allows_only_safe_schemes() {
+        assert!(validate_external_url("https://example.com").is_ok());
+        assert!(validate_external_url("http://example.com").is_ok());
+        assert!(validate_external_url("mailto:hi@example.com").is_ok());
+        assert!(validate_external_url("javascript:alert(1)").is_err());
+        assert!(validate_external_url("file:///etc/passwd").is_err());
     }
 }

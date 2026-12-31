@@ -4,8 +4,10 @@
 //! Archive picked or pasted images and their metadata directly in SQLite.
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::time::{Duration, Instant};
 
 use terse_editor::Doc;
 use terse_store::blobs::blob_ref_ranges;
@@ -16,26 +18,23 @@ const MAX_IMAGE_BYTES: usize = 50 * 1024 * 1024;
 
 /// Image metadata sniffed directly from raw header bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SniffedImage {
+struct SniffedImage {
     pub mime: &'static str,
-    pub ext: &'static str,
     pub dims: Option<(u32, u32)>,
 }
 
 /// Inspect raw bytes to identify a supported image format and, when available
 /// in the header, its pixel dimensions `(width, height)`.
-pub fn sniff_image(bytes: &[u8]) -> Option<SniffedImage> {
+fn sniff_image(bytes: &[u8]) -> Option<SniffedImage> {
     if let Some(dims) = sniff_png(bytes) {
         return Some(SniffedImage {
             mime: "image/png",
-            ext: "png",
             dims,
         });
     }
     if bytes.len() >= 3 && bytes[0] == 0xff && bytes[1] == 0xd8 && bytes[2] == 0xff {
         return Some(SniffedImage {
             mime: "image/jpeg",
-            ext: "jpg",
             dims: sniff_jpeg_dims(bytes),
         });
     }
@@ -44,14 +43,12 @@ pub fn sniff_image(bytes: &[u8]) -> Option<SniffedImage> {
         let h = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
         return Some(SniffedImage {
             mime: "image/gif",
-            ext: "gif",
             dims: (w > 0 && h > 0).then_some((w, h)),
         });
     }
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         return Some(SniffedImage {
             mime: "image/webp",
-            ext: "webp",
             dims: sniff_webp_dims(bytes),
         });
     }
@@ -61,14 +58,12 @@ pub fn sniff_image(bytes: &[u8]) -> Option<SniffedImage> {
         let dims = (w > 0 && h != 0).then_some((w as u32, h.unsigned_abs()));
         return Some(SniffedImage {
             mime: "image/bmp",
-            ext: "bmp",
             dims,
         });
     }
     if is_svg(bytes) {
         return Some(SniffedImage {
             mime: "image/svg+xml",
-            ext: "svg",
             dims: None,
         });
     }
@@ -76,7 +71,7 @@ pub fn sniff_image(bytes: &[u8]) -> Option<SniffedImage> {
 }
 
 /// Map a MIME type back to a file extension for portable export.
-pub fn ext_for_mime(mime: &str) -> &'static str {
+fn ext_for_mime(mime: &str) -> &'static str {
     match mime.trim().to_ascii_lowercase().as_str() {
         "image/png" => "png",
         "image/jpeg" | "image/jpg" => "jpg",
@@ -118,13 +113,20 @@ pub fn ingest_image_bytes(
 /// `(BlobMeta, markdown_snippet)`.
 pub fn ingest_image_file(store: &Store, path: &Path) -> Result<(BlobMeta, String), String> {
     let meta = fs::metadata(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    if meta.len() as usize > MAX_IMAGE_BYTES {
+    if !meta.is_file() {
+        return Err(format!("not a regular file: {}", path.display()));
+    }
+    if meta.len() > MAX_IMAGE_BYTES as u64 {
         return Err(format!(
             "image exceeds {} MiB limit",
             MAX_IMAGE_BYTES / (1024 * 1024)
         ));
     }
-    let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    // The file may grow between metadata and read. Cap the read itself.
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .and_then(|f| f.take(MAX_IMAGE_BYTES as u64 + 1).read_to_end(&mut bytes))
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let alt = path.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
     ingest_image_bytes(store, &bytes, alt)
 }
@@ -137,10 +139,10 @@ pub fn try_ingest_pasted_image_path(
     pasted: &str,
 ) -> Option<Result<(BlobMeta, String), String>> {
     let trimmed = pasted.trim();
-    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
+    if trimmed.is_empty() || terse_editor::text_boundary::has_line_break(pasted) {
         return None;
     }
-    let path: PathBuf = if let Some(local) = optics_window::file_uri_to_path(trimmed) {
+    let path: PathBuf = if let Some(local) = portico_window::file_uri_to_path(trimmed) {
         PathBuf::from(local)
     } else if trimmed.starts_with('/') || trimmed.starts_with("./") || trimmed.starts_with("../") {
         PathBuf::from(trimmed)
@@ -156,20 +158,28 @@ pub fn try_ingest_pasted_image_path(
 
 /// Attempt to read an image payload directly from the OS clipboard.
 ///
-/// `optics-ui`'s clipboard interface currently exposes UTF-8 text only, so
+/// `portico-ui`'s clipboard interface currently exposes UTF-8 text only, so
 /// binary image pastes probe the platform clipboard tool when available.
 /// Returns `None` cleanly when no image is on the clipboard or the helper is
 /// absent.
 pub fn read_clipboard_image() -> Option<Vec<u8>> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let deadline = Instant::now() + Duration::from_secs(1);
+    #[cfg(target_os = "linux")]
+    const TYPES_LIMIT: usize = 64 * 1024;
     #[cfg(target_os = "linux")]
     {
         // Probe offered MIME types in ONE fast call before fetching bytes so
         // ordinary text pastes (99% of Ctrl+V) never spawn 3 failing processes.
         if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-            if let Some(types) = run_capture("wl-paste", &["--list-types"]) {
+            if let Some(types) = run_capture("wl-paste", &["--list-types"], TYPES_LIMIT, deadline) {
                 if let Some(mime) = pick_preferred_image_mime(&types) {
-                    if let Some(bytes) = run_capture("wl-paste", &["--no-newline", "--type", mime])
-                    {
+                    if let Some(bytes) = run_capture(
+                        "wl-paste",
+                        &["--no-newline", "--type", mime],
+                        MAX_IMAGE_BYTES,
+                        deadline,
+                    ) {
                         if sniff_image(&bytes).is_some() {
                             return Some(bytes);
                         }
@@ -178,13 +188,19 @@ pub fn read_clipboard_image() -> Option<Vec<u8>> {
             }
         }
         if std::env::var_os("DISPLAY").is_some() {
-            if let Some(targets) =
-                run_capture("xclip", &["-selection", "clipboard", "-t", "TARGETS", "-o"])
-            {
+            if let Some(targets) = run_capture(
+                "xclip",
+                &["-selection", "clipboard", "-t", "TARGETS", "-o"],
+                TYPES_LIMIT,
+                deadline,
+            ) {
                 if let Some(mime) = pick_preferred_image_mime(&targets) {
-                    if let Some(bytes) =
-                        run_capture("xclip", &["-selection", "clipboard", "-t", mime, "-o"])
-                    {
+                    if let Some(bytes) = run_capture(
+                        "xclip",
+                        &["-selection", "clipboard", "-t", mime, "-o"],
+                        MAX_IMAGE_BYTES,
+                        deadline,
+                    ) {
                         if sniff_image(&bytes).is_some() {
                             return Some(bytes);
                         }
@@ -196,7 +212,7 @@ pub fn read_clipboard_image() -> Option<Vec<u8>> {
     }
     #[cfg(target_os = "macos")]
     {
-        if let Some(bytes) = run_capture("pngpaste", &["-"]) {
+        if let Some(bytes) = run_capture("pngpaste", &["-"], MAX_IMAGE_BYTES, deadline) {
             if sniff_image(&bytes).is_some() {
                 return Some(bytes);
             }
@@ -284,7 +300,13 @@ fn sanitize_asset_dir_stem(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
         .map(|c| {
-            if c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | '#' | '?') {
+            if c.is_whitespace()
+                || c.is_control()
+                || matches!(
+                    c,
+                    '(' | ')' | '[' | ']' | '<' | '>' | '#' | '?' | '%' | '\\' | '&' | ':'
+                )
+            {
                 '_'
             } else {
                 c
@@ -340,18 +362,50 @@ fn has_image_extension(path: &Path) -> bool {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn run_capture(program: &str, args: &[&str]) -> Option<Vec<u8>> {
-    let out = Command::new(program)
+fn run_capture(program: &str, args: &[&str], limit: usize, deadline: Instant) -> Option<Vec<u8>> {
+    use std::os::{fd::OwnedFd, unix::net::UnixStream};
+    use std::process::{Command, Stdio};
+
+    // A socket lets us enforce the deadline even if a helper never closes
+    // stdout. All probes for this request share the same time budget.
+    deadline.checked_duration_since(Instant::now())?;
+    let (mut reader, writer) = UnixStream::pair().ok()?;
+    let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
+        .stdout(Stdio::from(OwnedFd::from(writer)))
         .stderr(Stdio::null())
-        .output()
+        .spawn()
         .ok()?;
-    if out.status.success() && !out.stdout.is_empty() && out.stdout.len() <= MAX_IMAGE_BYTES {
-        Some(out.stdout)
-    } else {
-        None
+    let result = (|| {
+        let mut bytes = Vec::new();
+        let mut buf = [0; 16384];
+        loop {
+            let remaining = deadline.checked_duration_since(Instant::now())?;
+            reader.set_read_timeout(Some(remaining)).ok()?;
+            let n = reader.read(&mut buf).ok()?;
+            if n == 0 {
+                break;
+            }
+            if n > limit - bytes.len() {
+                return None;
+            }
+            bytes.extend_from_slice(&buf[..n]);
+        }
+        // EOF can precede process exit.
+        loop {
+            if let Some(status) = child.try_wait().ok()? {
+                return (status.success() && !bytes.is_empty()).then_some(bytes);
+            }
+            let remaining = deadline.checked_duration_since(Instant::now())?;
+            std::thread::sleep(remaining.min(Duration::from_millis(2)));
+        }
+    })();
+    if result.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
     }
+    result
 }
 
 // ---------------------------------------------------------------------------
@@ -440,8 +494,13 @@ fn sniff_webp_dims(bytes: &[u8]) -> Option<(u32, u32)> {
 
 fn is_svg(bytes: &[u8]) -> bool {
     let prefix_len = bytes.len().min(512);
-    let Ok(head) = std::str::from_utf8(&bytes[..prefix_len]) else {
-        return false;
+    // A fixed byte window can end partway through a UTF-8 scalar.
+    let head = match std::str::from_utf8(&bytes[..prefix_len]) {
+        Ok(head) => head,
+        Err(e) if e.error_len().is_none() && bytes.len() > prefix_len => {
+            std::str::from_utf8(&bytes[..e.valid_up_to()]).unwrap_or_default()
+        }
+        Err(_) => return false,
     };
     let trimmed = head.trim_start_matches('\u{feff}').trim_start();
     trimmed.starts_with("<svg") || (trimmed.starts_with("<?xml") && trimmed.contains("<svg"))
@@ -479,7 +538,6 @@ mod tests {
             sniff_image(&png),
             Some(SniffedImage {
                 mime: "image/png",
-                ext: "png",
                 dims: Some((1280, 720)),
             })
         );
@@ -489,7 +547,6 @@ mod tests {
             sniff_image(&gif),
             Some(SniffedImage {
                 mime: "image/gif",
-                ext: "gif",
                 dims: Some((320, 240)),
             })
         );
@@ -498,12 +555,39 @@ mod tests {
             sniff_image(b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>"),
             Some(SniffedImage {
                 mime: "image/svg+xml",
-                ext: "svg",
                 dims: None,
             })
         );
 
         assert_eq!(sniff_image(b"plain text is not an image"), None);
+    }
+
+    #[test]
+    fn svg_header_scan_can_end_inside_a_multibyte_character() {
+        let svg = format!("<svg>{}甲</svg>", " ".repeat(506));
+        assert_eq!(sniff_image(svg.as_bytes()).unwrap().mime, "image/svg+xml");
+    }
+
+    #[test]
+    fn exported_asset_names_are_literal_relative_urls() {
+        assert_eq!(
+            sanitize_asset_dir_stem("file:甲%20x&amp;z"),
+            "file_甲_20x_amp;z"
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn helper_output_and_runtime_are_bounded() {
+        let deadline = || Instant::now() + Duration::from_secs(2);
+        assert_eq!(
+            run_capture("printf", &["abc"], 3, deadline()).as_deref(),
+            Some(b"abc".as_slice())
+        );
+        assert!(run_capture("printf", &["abcd"], 3, deadline()).is_none());
+        let start = Instant::now();
+        assert!(run_capture("sleep", &["5"], 3, start + Duration::from_millis(40)).is_none());
+        assert!(start.elapsed() < Duration::from_secs(3));
     }
 
     #[test]
@@ -527,6 +611,13 @@ mod tests {
             .expect("local image path should be detected")
             .unwrap();
         assert_eq!(pasted_res.0.hash, meta.hash);
+        for wrapped in [
+            format!("{}\n", src_img.display()),
+            format!("{}\u{2028}", src_img.display()),
+            format!("\r\n{}", src_img.display()),
+        ] {
+            assert!(try_ingest_pasted_image_path(&store, &wrapped).is_none());
+        }
 
         // Save into a document and export as portable Markdown.
         let doc_id = store.create_document().unwrap();
@@ -611,6 +702,5 @@ mod tests {
         assert!(try_ingest_pasted_image_path(&store, "hello world").is_none());
         assert!(try_ingest_pasted_image_path(&store, "/nonexistent/file.png").is_none());
         assert!(try_ingest_pasted_image_path(&store, "line1\nline2").is_none());
-        let _ = DocId(1);
     }
 }

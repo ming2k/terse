@@ -356,9 +356,15 @@ pub(crate) fn trash(conn: &Connection, id: DocId) -> Result<()> {
     Ok(())
 }
 
-/// Always hand the editor a loaded, active replacement. A failure to create
-/// or load it rolls back both the final save and the lifecycle change.
-pub(crate) fn trash_open(conn: &Connection, doc: &Doc, session_id: [u8; 16]) -> Result<Doc> {
+/// Save pending edits on the open note, move it to trash, and load the next
+/// active note if one exists. Returns `Ok(None)` when no active note remains
+/// instead of synthesizing a blank document. Any failure while saving,
+/// trashing, or loading an existing replacement rolls back the transaction.
+pub(crate) fn trash_open(
+    conn: &Connection,
+    doc: &Doc,
+    session_id: [u8; 16],
+) -> Result<Option<Doc>> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     save_in_tx(&tx, doc, session_id)?;
     trash_in_tx(&tx, doc.id)?;
@@ -370,11 +376,10 @@ pub(crate) fn trash_open(conn: &Connection, doc: &Doc, session_id: [u8; 16]) -> 
             |r| Ok(DocId(r.get(0)?)),
         )
         .optional()?;
-    let id = match next {
-        Some(id) => id,
-        None => create_in_tx(&tx)?,
+    let replacement = match next {
+        Some(id) => Some(load_in_tx(&tx, id, session_id)?.ok_or(StoreError::NotFound)?),
+        None => None,
     };
-    let replacement = load_in_tx(&tx, id, session_id)?.ok_or(StoreError::NotFound)?;
     tx.commit()?;
     Ok(replacement)
 }
@@ -440,6 +445,21 @@ pub(crate) fn delete_forever(conn: &Connection, id: DocId) -> Result<()> {
     crate::blobs::mark_unreferenced_if_unused(&tx, &old_refs)?;
     tx.commit()?;
     Ok(())
+}
+
+/// Permanently delete every *trashed* document and all dependent rows in a
+/// single atomic transaction. Active documents remain untouched.
+pub(crate) fn empty_trash(conn: &Connection) -> Result<usize> {
+    let tx = conn.unchecked_transaction()?;
+    let old_refs = crate::blobs::trashed_document_ref_strings(&tx)?;
+    tx.execute(
+        "DELETE FROM documents_fts WHERE rowid IN (SELECT id FROM documents WHERE status = 'trashed')",
+        [],
+    )?;
+    let changed = tx.execute("DELETE FROM documents WHERE status = 'trashed'", [])?;
+    crate::blobs::mark_unreferenced_if_unused(&tx, &old_refs)?;
+    tx.commit()?;
+    Ok(changed)
 }
 
 /// A document's lifecycle state, decoded strictly.
@@ -788,6 +808,45 @@ mod tests {
     }
 
     #[test]
+    fn trashing_last_open_note_saves_edits_and_returns_none() {
+        let (s, id) = store_with_note("initial");
+        let mut draft = s.load_active_document(id).unwrap().unwrap();
+        let version = draft.base_version;
+        draft.blocks[0].text = "final edit before trash".into();
+
+        let replacement = s.trash_open_document(&draft).unwrap();
+        assert!(replacement.is_none());
+        assert!(s.list_documents().unwrap().is_empty());
+        assert!(s.search_documents("final").unwrap().is_empty());
+
+        let trashed = s.list_trashed().unwrap();
+        assert_eq!(trashed.len(), 1);
+        assert_eq!(trashed[0].id, id);
+        let stored = s.load_document(id).unwrap().unwrap();
+        assert_eq!(stored.body_text(), "final edit before trash");
+        assert_eq!(stored.base_version, version + 2);
+    }
+
+    #[test]
+    fn trashing_open_note_with_neighbor_returns_next_active_note() {
+        let (s, first) = store_with_note("first");
+        let second = s.create_document().unwrap();
+        let mut second_doc = s.load_active_document(second).unwrap().unwrap();
+        second_doc.blocks[0].text = "second".into();
+        let v = s.save_document(&second_doc).unwrap().version();
+        second_doc.mark_persisted(v);
+
+        let replacement = s
+            .trash_open_document(&second_doc)
+            .unwrap()
+            .expect("remaining active neighbor should be loaded");
+        assert_eq!(replacement.id, first);
+        assert_eq!(replacement.body_text(), "first");
+        assert_eq!(s.list_documents().unwrap().len(), 1);
+        assert_eq!(s.list_trashed().unwrap()[0].id, second);
+    }
+
+    #[test]
     fn replacement_must_be_loadable_before_trashing_the_open_note() {
         let (s, original) = store_with_note("original");
         let draft = s.load_document(original).unwrap().unwrap();
@@ -847,6 +906,44 @@ mod tests {
             .query_row("SELECT count(*) FROM documents_fts", [], |r| r.get(0))
             .unwrap();
         assert_eq!(rows, 0);
+    }
+
+    #[test]
+    fn empty_trash_deletes_only_trashed_documents_and_orphan_index_entries() {
+        let (s, active_id) = store_with_note("keep active note");
+        let trashed_a = s.create_document().unwrap();
+        let mut doc_a = s.load_document(trashed_a).unwrap().unwrap();
+        doc_a.blocks[0].text = "discard alpha".into();
+        doc_a.revision += 1;
+        s.save_document(&doc_a).unwrap();
+
+        let trashed_b = s.create_document().unwrap();
+        let mut doc_b = s.load_document(trashed_b).unwrap().unwrap();
+        doc_b.blocks[0].text = "discard beta".into();
+        doc_b.revision += 1;
+        s.save_document(&doc_b).unwrap();
+
+        assert_eq!(s.empty_trash().unwrap(), 0);
+
+        s.trash_document(trashed_a).unwrap();
+        s.trash_document(trashed_b).unwrap();
+        // Simulate an orphan FTS entry for one of the trashed notes.
+        s.conn()
+            .execute(
+                "INSERT OR REPLACE INTO documents_fts (rowid, title, body) VALUES (?1, 't', 'discard alpha')",
+                params![trashed_a.0],
+            )
+            .unwrap();
+
+        assert_eq!(s.empty_trash().unwrap(), 2);
+        assert!(s.list_trashed().unwrap().is_empty());
+        assert_eq!(s.list_documents().unwrap().len(), 1);
+        assert_eq!(s.list_documents().unwrap()[0].id, active_id);
+        assert!(s.load_document(trashed_a).unwrap().is_none());
+        assert!(s.load_document(trashed_b).unwrap().is_none());
+        assert!(s.search("discard").unwrap().is_empty());
+        assert_eq!(s.search("active").unwrap().len(), 1);
+        assert_eq!(s.empty_trash().unwrap(), 0);
     }
 
     #[test]

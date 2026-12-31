@@ -217,12 +217,14 @@ fn document_lifecycle_matches_reference_across_reopens_and_restores() {
         store.backup_to(&backup).unwrap();
 
         // Trash the open document with a pending edit that drops its only
-        // attachment. Both the edit and the lifecycle change must commit.
+        // attachment. Both the edit and the lifecycle change must commit,
+        // leaving the workspace empty without synthesizing a replacement.
         assert!(store.delete_document_forever(id).is_err());
         let last = expected.rows.pop().unwrap().0;
         Transaction::apply(&mut editor, Command::RemoveBlock { id: BlockId(last) }).unwrap();
         let replacement = store.trash_open_document(editor.doc()).unwrap();
-        assert_ne!(replacement.id, id);
+        assert!(replacement.is_none());
+        assert!(store.list_documents().unwrap().is_empty());
         expected.version += 2;
         expected.trashed = true;
         store.trash_document(id).unwrap();

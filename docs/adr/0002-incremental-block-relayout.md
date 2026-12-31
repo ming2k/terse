@@ -227,5 +227,5 @@ change has to re-wrap.
 
 ## Links
 
-- System invariants: [docs/dev/invariants.md](../dev/invariants.md)
+- System invariants: [docs/dev/standards/invariants.md](../dev/standards/invariants.md)
 - ADR index: [ADR Index](index.md)

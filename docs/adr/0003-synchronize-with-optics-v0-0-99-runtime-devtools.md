@@ -202,6 +202,6 @@ The only source break was (1).
   [Optics ADR-0197](../../../optics/docs/adr/0197-shader-support-three-layer-contract-and-offline-compiler.md),
   [Optics ADR-0198](../../../optics/docs/adr/0198-retained-state-destructors-and-reachable-routes.md),
   [Optics ADR-0199](../../../optics/docs/adr/0199-shader-contract-completion-vertex-output-and-layout-ties.md)
-- Local Optics development: [docs/dev/local-worktree.md](../dev/local-worktree.md)
+- Local Optics development: [docs/dev/guides/local-worktree.md](../dev/guides/local-worktree.md)
 - Keyboard shortcuts: [docs/reference/keyboard-shortcuts.md](../reference/keyboard-shortcuts.md)
 - ADR index: [ADR Index](index.md)

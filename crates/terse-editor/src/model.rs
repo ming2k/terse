@@ -1,14 +1,27 @@
 //! The document tree: an ordered list of blocks keyed by stable id.
 //!
-//! A block is exactly its source: `text` holds the complete
-//! Markdown of that line — indentation, marker, content and any closing fence —
-//! and the structure ([`crate::block::BlockShape`]) is derived from it. Nothing
-//! structural is stored, so what the user sees is what the bytes say.
+//! Block boundaries and IDs are explicit. Each block owns its full Markdown
+//! source, including any internal line breaks. Its [`magimark::BlockShape`]
+//! is derived from those bytes. Flattening a document loses boundary identity.
 
 use std::fmt;
 
 use crate::Revision;
-use crate::block::{BlockShape, shape};
+pub use magimark::BlockKind;
+use magimark::block::{BlockShape, parse_table, shape};
+use magimark::span::{Span, SpanKind, scan};
+
+/// Flatten block boundaries to one LF, even beside empty fragments.
+pub(crate) fn join_source<'a>(parts: impl IntoIterator<Item = &'a str>) -> String {
+    let mut out = String::new();
+    for (i, part) in parts.into_iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(part);
+    }
+    out
+}
 
 /// Maximum number of characters a derived [`Doc::title`] carries.
 ///
@@ -30,7 +43,16 @@ pub fn title_from_source(text: &str) -> String {
     // A fenced container's content spans the whole body; its title is the
     // first non-blank line of that body, not the fence or the info string.
     let content = text.get(shape.content.clone()).unwrap_or("");
-    let line = if shape.literal {
+    let line = if shape.kind == BlockKind::Table {
+        parse_table(text)
+            .and_then(|t| {
+                t.header
+                    .cells
+                    .into_iter()
+                    .find_map(|r| text.get(r).map(str::trim).filter(|s| !s.is_empty()))
+            })
+            .unwrap_or("")
+    } else if shape.literal {
         content
             .lines()
             .map(str::trim)
@@ -55,14 +77,14 @@ fn strip_image_destinations(line: &str) -> std::borrow::Cow<'_, str> {
     if !line.contains("![") {
         return std::borrow::Cow::Borrowed(line);
     }
-    let spans = crate::span::scan(line);
-    if !spans.iter().any(|s| s.kind == crate::span::SpanKind::Image) {
+    let spans = scan(line);
+    if !spans.iter().any(|s| s.kind == SpanKind::Image) {
         return std::borrow::Cow::Borrowed(line);
     }
     let mut out = String::with_capacity(line.len());
     let mut cursor = 0usize;
     for s in spans {
-        if s.kind == crate::span::SpanKind::Image {
+        if s.kind == SpanKind::Image {
             out.push_str(&line[cursor..s.start]);
             out.push_str(&line[s.inner]);
             cursor = s.end;
@@ -95,46 +117,9 @@ impl fmt::Display for BlockId {
     }
 }
 
-/// Top-level block kinds supported by the editor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum BlockKind {
-    Paragraph,
-    Heading { level: u8 },
-    Quote,
-    Bullet,
-    Ordered,
-    Task { done: bool },
-    Code,
-    Divider,
-    Math,
-}
-
-impl BlockKind {
-    pub const MAX_HEADING: u8 = 6;
-
-    #[inline]
-    pub fn is_text_bearing(self) -> bool {
-        !matches!(self, BlockKind::Divider)
-    }
-
-    #[inline]
-    pub fn is_list_item(self) -> bool {
-        matches!(
-            self,
-            BlockKind::Bullet | BlockKind::Ordered | BlockKind::Task { .. }
-        )
-    }
-
-    #[inline]
-    pub fn is_heading(self) -> bool {
-        matches!(self, BlockKind::Heading { .. })
-    }
-
-    #[inline]
-    pub fn is_literal(self) -> bool {
-        matches!(self, BlockKind::Code | BlockKind::Math)
-    }
+/// The onboarding hint belongs only to the pristine paragraph of a new doc.
+pub fn should_draw_document_hint(doc: &Doc) -> bool {
+    matches!(doc.blocks.as_slice(), [block] if block.text.is_empty())
 }
 
 /// Workspace-local document id (the `documents.id` primary key).
@@ -188,12 +173,12 @@ impl Block {
     /// (`[INV-BLOCK-04]`), so the scan runs over `shape().content` and the
     /// ranges are shifted back — never across the marker — and a fenced
     /// container has no inline spans at all.
-    pub fn spans(&self) -> Vec<crate::span::Span> {
+    pub fn spans(&self) -> Vec<Span> {
         let shape = self.shape();
         if shape.literal {
             return Vec::new();
         }
-        crate::span::scan(&self.text[shape.content.clone()])
+        scan(&self.text[shape.content.clone()])
             .into_iter()
             .map(|s| s.shifted(shape.content.start))
             .collect()
@@ -403,14 +388,7 @@ impl Doc {
 
     /// Plain-text body (blocks joined by '\n'), for word counts and search.
     pub fn body_text(&self) -> String {
-        let mut out = String::new();
-        for (i, b) in self.blocks.iter().enumerate() {
-            if i > 0 {
-                out.push('\n');
-            }
-            out.push_str(&b.text);
-        }
-        out
+        join_source(self.blocks.iter().map(|b| b.text.as_str()))
     }
 
     // ---------------------------------------------------------------------

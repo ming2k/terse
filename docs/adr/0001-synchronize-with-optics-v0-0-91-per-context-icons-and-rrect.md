@@ -179,7 +179,7 @@ documentation still described the pre-0.0.74 stack (`iris`, `lens`, `flux`,
   `../optics/crates/*`, so the *actual* build already resolved `v0.0.91` and
   failed. A pinned old tag would only make `main` diverge from the tree the
   project develops against — the exact version skew
-  [Local Worktree](../dev/local-worktree.md) exists to
+  [Local Worktree](../dev/guides/local-worktree.md) exists to
   prevent.
 
 ---
@@ -205,5 +205,5 @@ documentation still described the pre-0.0.74 stack (`iris`, `lens`, `flux`,
   [Optics ADR-0175](../../../optics/docs/adr/0175-per-corner-analytic-squircle-sdf-and-unified-corner-radii.md),
   [Optics ADR-0176](../../../optics/docs/adr/0176-retire-rust-optics-facade-crate.md),
   [Optics ADR-0177](../../../optics/docs/adr/0177-absorb-motion-into-ui.md)
-- Local Optics development: [docs/dev/local-worktree.md](../dev/local-worktree.md)
+- Local Optics development: [docs/dev/guides/local-worktree.md](../dev/guides/local-worktree.md)
 - ADR index: [ADR Index](index.md)

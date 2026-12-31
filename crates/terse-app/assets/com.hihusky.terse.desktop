@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Terse
+Comment=Write and organize Markdown notes
+Exec=terse
+Icon=com.hihusky.terse
+Terminal=false
+Categories=Utility;TextEditor;

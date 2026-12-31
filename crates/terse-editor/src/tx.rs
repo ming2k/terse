@@ -1,21 +1,17 @@
-//! Editing commands and transactions (plan §11.3).
+//! Editing commands and transactions.
 //!
-//! The editor mutates a [`Doc`] + [`Selection`] directly via its high-level
-//! methods. A [`Transaction`] snapshots the *selection before* the edit and
-//! a clone of the *document before* the edit, so undo/redo can restore exact
-//! state without re-deriving it. This is simpler and more obviously correct
-//! than inverse-command replay for an MVP, at the cost of memory — acceptable
-//! because the working set is the currently-open document.
+//! A transaction captures document content and selection on both sides of
+//! an edit. Replay restores those snapshots while keeping revision, save
+//! acknowledgement and block allocation monotonic.
 
 use crate::Revision;
+use crate::clipboard;
 use crate::editor::{Editor, Position, Selection};
-use crate::markdown;
-use crate::model::{Block, BlockId, BlockKind, Doc, DocId};
-use crate::span::SpanKind as MarkKind;
+use crate::model::{BlockId, BlockKind, Doc};
+use crate::text_boundary::has_line_break;
+use magimark::SpanKind as MarkKind;
 
-/// A user-intent editing command. The history layer groups consecutive
-/// `InsertText`s that arrive within the same coalescing window into one undo
-/// step (plan §11.3: "连续输入合并为一个撤销单位").
+/// A single editing intent from the host.
 #[derive(Debug, Clone)]
 pub enum Command {
     /// Insert `text` at the caret, replacing any selection.
@@ -30,40 +26,50 @@ pub enum Command {
     DeleteWord,
     /// Enter: split the block at the caret.
     SplitBlock { continue_markers: bool },
+    /// Shift+Enter: insert one visible LF without contextual Enter rules.
+    InsertLineBreak,
     /// Change the focused block's kind.
     SetBlockKind { kind: BlockKind },
+    /// Apply the requested kind, or return to prose if already active.
+    ToggleBlockKind { kind: BlockKind },
     /// Indent the focused block in or out.
     Indent { out: bool },
     /// Toggle a mark over the active selection.
     ToggleMark { kind: MarkKind },
-    /// Paste a chunk of (possibly multi-line) text. Outside code blocks the
-    /// text is parsed as Markdown first, so structure and inline marks
-    /// survive the clipboard round-trip.
+    /// Toggle a task block's checkbox (`- [ ] ` ↔ `- [x] `).
+    ToggleTask { id: BlockId },
+    /// Paste plain source. Text carries no block IDs or boundary metadata.
     Paste { text: String },
     /// Drop a block by id, structurally (its text is discarded, not merged
     /// into neighbours). Used by the toolbar/gutter.
     RemoveBlock { id: BlockId },
-    /// Set the selection (movement only — no document change, but we still
-    /// push it as its own transaction so redo restores the caret).
+    /// Change the selection without modifying the document.
     SetSelection { sel: Selection },
 }
 
+/// Only these operations may join an existing undo step. No text payload
+/// survives in this key, even when the original command contains a long paste.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EditRun {
+    Typing,
+    Backspace,
+    Delete,
+}
+
 impl Command {
-    /// Whether two consecutive commands of the same family should coalesce
-    /// into a single undo entry (plan §11.3).
-    pub fn coalesces_with(&self, prev: &Command) -> bool {
-        match (self, prev) {
-            // run of plain text inserts with no intervening selection change
-            (Command::InsertText { text: a }, Command::InsertText { text: b }) => {
-                // A newline (LF or CR, on either side) breaks the run.
-                !a.contains('\n') && !b.contains('\n') && !a.contains('\r') && !b.contains('\r')
-            }
-            (Command::Backspace, Command::Backspace) => true,
-            // Forward-delete joins its runs the same way Backspace does —
-            // holding either key is one undo step, not one per repeat.
-            (Command::Delete, Command::Delete) => true,
-            _ => false,
+    pub(crate) fn edit_run(&self) -> Option<EditRun> {
+        match self {
+            Self::InsertText { text } if !has_line_break(text) => Some(EditRun::Typing),
+            Self::Backspace => Some(EditRun::Backspace),
+            Self::Delete => Some(EditRun::Delete),
+            _ => None,
         }
+    }
+
+    /// Eligibility only. History also checks time and selection continuity.
+    pub fn coalesces_with(&self, prev: &Command) -> bool {
+        self.edit_run()
+            .is_some_and(|run| Some(run) == prev.edit_run())
     }
 
     /// Does this command mutate the document (vs just moving the caret)?
@@ -86,13 +92,8 @@ pub enum EditError {
     UnknownBlock,
 }
 
-/// A committed unit of editing: the pre-edit `Doc` + `Selection` snapshots
-/// and the post-edit `Doc` + `Selection`, plus the originating command for
-/// debugging.
-///
-/// We snapshot full state rather than computing inverse deltas: it is the
-/// obviously-correct option for a single-document MVP, and the doc is small
-/// enough that the clone cost is negligible against a 16 ms frame budget.
+/// A committed edit. The command is available to the caller for diagnostics.
+/// History retains the snapshots and discards the command payload.
 #[derive(Debug, Clone)]
 pub struct Transaction {
     pub command: Command,
@@ -138,17 +139,33 @@ impl Transaction {
         {
             return;
         }
-        doc.blocks.clone_from(&target.blocks);
-        doc.retain_block_ids(target.next_block_id());
-        doc.bump();
+        *doc = restore_snapshot(target, doc.revision, doc.base_version, doc.next_block_id());
         editor.set_selection(sel);
     }
+}
+
+/// Both direct replay and history preserve the latest save acknowledgement
+/// and allocation cursor. Each restoration gets its own cache revision.
+pub(crate) fn restore_snapshot(
+    snapshot: &Doc,
+    revision: Revision,
+    base_version: u64,
+    next_block_id: BlockId,
+) -> Doc {
+    let mut doc = snapshot.clone();
+    doc.revision = revision.max(doc.revision);
+    doc.bump();
+    // Only the live editing session can acknowledge a save.
+    doc.base_version = base_version;
+    doc.retain_block_ids(next_block_id);
+    doc
 }
 
 fn apply_command(editor: &mut Editor, cmd: &Command) -> Result<(), EditError> {
     match cmd {
         Command::InsertText { text } => editor.insert_text(text),
-        Command::Paste { text } => paste(editor, text),
+        Command::Paste { text } => clipboard::paste(editor, text),
+        Command::InsertLineBreak => editor.insert_text("\n"),
         Command::Backspace => editor.backspace(),
         Command::Delete => editor.delete_forward(),
         Command::BackspaceWord => editor.backspace_word(),
@@ -157,110 +174,27 @@ fn apply_command(editor: &mut Editor, cmd: &Command) -> Result<(), EditError> {
             editor.split_with_continuation(*continue_markers)
         }
         Command::SetBlockKind { kind } => editor.set_block_kind(*kind),
+        Command::ToggleBlockKind { kind } => {
+            let active = editor
+                .doc()
+                .get(editor.caret().block)
+                .ok_or(EditError::UnknownBlock)?;
+            editor.set_block_kind(if active.kind() == *kind {
+                BlockKind::Paragraph
+            } else {
+                *kind
+            });
+        }
         Command::Indent { out } => editor.indent(*out),
         Command::ToggleMark { kind } => editor.toggle_mark(*kind),
+        Command::ToggleTask { id } => {
+            editor.toggle_task(*id);
+        }
         Command::RemoveBlock { id } => remove_block(editor, *id)?,
         Command::SetSelection { sel } => editor.set_selection(*sel),
     }
     editor.sanitize();
     Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// Paste
-// ---------------------------------------------------------------------------
-
-/// Pasted Markdown already contains all of its delimiters. Preserve the
-/// source without interpreting annotations or discarding blank lines.
-fn paste(editor: &mut Editor, text: &str) {
-    // Clipboard text may carry CRLF (or lone CR) line endings; normalize
-    // before parsing so no stray '\r' survives in blocks.
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-    if normalized.is_empty() {
-        return;
-    }
-    let in_literal = editor
-        .doc()
-        .get(editor.caret().block)
-        .is_some_and(|b| b.kind().is_literal());
-    if in_literal {
-        paste_literal(editor, &normalized);
-        return;
-    }
-    let parsed = markdown::from_source(DocId(0), &normalized);
-    let blocks = parsed.blocks;
-    if blocks.len() == 1 && blocks[0].kind() == BlockKind::Paragraph {
-        paste_inline(editor, &blocks[0]);
-    } else {
-        paste_blocks(editor, blocks);
-    }
-}
-
-/// Literal paste (code blocks): the first line merges at the caret, each
-/// following line becomes its own block.
-fn paste_literal(editor: &mut Editor, text: &str) {
-    let mut lines = text.split('\n');
-    if let Some(first) = lines.next() {
-        editor.insert_text(first);
-    }
-    for line in lines {
-        editor.split_block();
-        if !line.is_empty() {
-            editor.insert_text(line);
-        }
-    }
-}
-
-/// Single-paragraph paste: the parsed inline *source* is inserted verbatim,
-/// so delimiters land as real characters.
-fn paste_inline(editor: &mut Editor, incoming: &Block) {
-    if !editor.selection().is_caret() {
-        editor.delete_selection();
-    }
-    editor.insert_text(&incoming.text);
-}
-
-/// Multi-block paste: a wholly empty current block is replaced; otherwise
-/// the current block splits at the caret and the parsed blocks land between
-/// head and tail. Every incoming block is re-id'd from the target doc's
-/// allocator — `markdown::from_source` hands out ids from `BlockId::FIRST`, which
-/// would collide with the live document. The caret ends at the end of the
-/// last pasted block.
-fn paste_blocks(editor: &mut Editor, blocks: Vec<Block>) {
-    if blocks.is_empty() {
-        return;
-    }
-    if !editor.selection().is_caret() {
-        editor.delete_selection();
-    }
-    let caret = editor.caret();
-    let Some(cur_idx) = editor.doc().index_of(caret.block) else {
-        return;
-    };
-    let replacing_empty = editor.doc().blocks[cur_idx].text.is_empty();
-    if !replacing_empty {
-        editor.split_block();
-    }
-    let insert_at = if replacing_empty {
-        cur_idx
-    } else {
-        cur_idx + 1
-    };
-    let count = blocks.len();
-    let mut last: Option<(BlockId, usize)> = None;
-    for (i, mut b) in blocks.into_iter().enumerate() {
-        let id = editor.doc_mut().reserve_id();
-        b.id = id;
-        last = Some((id, b.text.len()));
-        editor.doc_mut().insert(insert_at + i, b);
-    }
-    if replacing_empty {
-        // The original empty block sits right after the pasted run.
-        editor.doc_mut().remove(insert_at + count);
-    }
-    if let Some((id, end)) = last {
-        editor.set_selection(Selection::caret(Position::new(id, end)));
-    }
 }
 
 /// Remove a block *structurally*: its text is discarded, never merged into a
@@ -298,7 +232,7 @@ fn remove_block(editor: &mut Editor, id: BlockId) -> Result<(), EditError> {
 mod tests {
     use super::*;
     use crate::editor::Position;
-    use crate::model::DocId;
+    use crate::model::{Block, DocId};
 
     #[test]
     fn coalesce_runs_of_inserts() {
@@ -569,14 +503,20 @@ para"
         assert_eq!(texts(&e), ["aZd"]);
     }
 
-    // -- Coalescing: CR on either side breaks the run --------------------------
-
     #[test]
-    fn coalesce_breaks_on_cr_either_side() {
-        let cr = Command::InsertText { text: "x\r".into() };
+    fn every_explicit_break_ends_a_typing_run_on_both_sides() {
         let plain = Command::InsertText { text: "y".into() };
-        assert!(!plain.coalesces_with(&cr)); // previous insert ended with CR
-        assert!(!cr.coalesces_with(&plain)); // new insert contains CR
+        for separator in [
+            "\n", "\r", "\r\n", "\u{000b}", "\u{000c}", "\u{0085}", "\u{2028}", "\u{2029}",
+        ] {
+            let multiline = Command::InsertText {
+                text: format!("x{separator}z"),
+            };
+            assert!(!plain.coalesces_with(&multiline));
+            assert!(!multiline.coalesces_with(&plain));
+        }
+        assert!(!plain.coalesces_with(&Command::InsertLineBreak));
+        assert!(!Command::InsertLineBreak.coalesces_with(&plain));
     }
 
     #[test]
@@ -597,5 +537,141 @@ para"
         assert_eq!(e.doc().blocks[0].text, "*hello*");
         assert_eq!(e.doc().blocks[0].spans().len(), 1);
         assert_eq!(e.caret().offset, 6);
+    }
+
+    #[test]
+    fn invalid_table_header_pastes_as_individual_plain_lines() {
+        let mut e = ed_with(&["xy"]);
+        e.set_selection(Selection::caret(Position::new(BlockId::FIRST, 1)));
+        let text = "|a|b|\n|---|\n|1|2|".into();
+        Transaction::apply(&mut e, Command::Paste { text }).unwrap();
+        assert_eq!(texts(&e), ["x|a|b|", "|---|", "|1|2|y"]);
+    }
+
+    #[test]
+    fn paste_preserves_fenced_code_and_tables_as_single_blocks() {
+        let mut e = Editor::new(Doc::empty(DocId(1)));
+        let md = "```rust\nfn main() {}\n```\n\n| A | B |\n|---|---|\n| 1 | 2 |";
+        Transaction::apply(&mut e, Command::Paste { text: md.into() }).unwrap();
+        assert_eq!(e.doc().len(), 3);
+        assert_eq!(e.doc().blocks[0].kind(), BlockKind::Code);
+        assert_eq!(e.doc().blocks[0].text, "```rust\nfn main() {}\n```");
+        assert_eq!(e.doc().blocks[2].kind(), BlockKind::Table);
+        assert_eq!(e.doc().body_text(), md);
+    }
+
+    #[test]
+    fn enter_on_closing_fence_exits_to_new_paragraph_and_literal_paste_stays_inside() {
+        let mut e = ed_with(&["```rust\nlet x = 1;\n```"]);
+        let id = e.doc().blocks[0].id;
+        // Paste leading newline on final empty line must stay inside the code block.
+        e.doc_mut().blocks[0].text = "```\nfoo\n\n```".into();
+        e.set_selection(Selection::caret(Position::new(id, 8)));
+        Transaction::apply(
+            &mut e,
+            Command::Paste {
+                text: "\nbar".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(e.doc().len(), 1);
+        assert_eq!(e.doc().blocks[0].kind(), BlockKind::Code);
+        assert!(e.doc().blocks[0].shape().close.is_some());
+
+        // Enter at the end of the closing fence exits cleanly into a new paragraph.
+        let end = e.doc().blocks[0].text.len();
+        e.set_selection(Selection::caret(Position::new(id, end)));
+        Transaction::apply(
+            &mut e,
+            Command::SplitBlock {
+                continue_markers: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(e.doc().len(), 2);
+        assert_eq!(e.doc().blocks[0].kind(), BlockKind::Code);
+        assert!(e.doc().blocks[0].shape().close.is_some());
+        assert_eq!(e.doc().blocks[1].kind(), BlockKind::Paragraph);
+        assert_eq!(e.caret().block, e.doc().blocks[1].id);
+    }
+
+    #[test]
+    fn toggle_mark_unwraps_when_caret_inside_or_delimiters_selected() {
+        let mut e = ed_with(&["**hello**"]);
+        let id = e.doc().blocks[0].id;
+        // Caret inside `**he|llo**` unwraps cleanly instead of inserting `****`.
+        e.set_selection(Selection::caret(Position::new(id, 4)));
+        Transaction::apply(
+            &mut e,
+            Command::ToggleMark {
+                kind: MarkKind::Bold,
+            },
+        )
+        .unwrap();
+        assert_eq!(e.doc().blocks[0].text, "hello");
+        assert_eq!(e.caret().offset, 2);
+
+        // Selecting including delimiters unwraps cleanly too.
+        e.doc_mut().blocks[0].text = "**hello**".into();
+        e.set_selection(Selection {
+            anchor: Position::new(id, 0),
+            focus: Position::new(id, 9),
+        });
+        Transaction::apply(
+            &mut e,
+            Command::ToggleMark {
+                kind: MarkKind::Bold,
+            },
+        )
+        .unwrap();
+        assert_eq!(e.doc().blocks[0].text, "hello");
+        assert_eq!(e.selection().anchor.offset, 0);
+        assert_eq!(e.selection().focus.offset, 5);
+    }
+
+    #[test]
+    fn toggle_task_flips_checkbox_as_undoable_transaction() {
+        let mut e = ed_with(&["  > - [ ] ship it"]);
+        let id = e.doc().blocks[0].id;
+        let tx = Transaction::apply(&mut e, Command::ToggleTask { id }).unwrap();
+        assert_eq!(e.doc().blocks[0].text, "  > - [x] ship it");
+        assert_eq!(e.doc().blocks[0].kind(), BlockKind::Task { done: true });
+        tx.undo(&mut e);
+        assert_eq!(e.doc().blocks[0].text, "  > - [ ] ship it");
+        assert_eq!(e.doc().blocks[0].kind(), BlockKind::Task { done: false });
+    }
+
+    #[test]
+    fn typing_gfm_table_line_by_line_merges_adds_rows_and_exits_cleanly() {
+        let mut e = Editor::new(Doc::empty(DocId(1)));
+        e.insert_text("| Name | Score |");
+        e.split_block();
+        e.insert_text("| --- | ---: |");
+        e.split_block();
+        // Header + delimiter merged into one Table block with an empty first data row.
+        assert_eq!(e.doc().len(), 1);
+        assert_eq!(e.doc().blocks[0].kind(), BlockKind::Table);
+        assert_eq!(
+            e.doc().blocks[0].text,
+            "| Name | Score |\n| --- | ---: |\n|  |  |"
+        );
+        // Type inside cell 0 and press Enter -> appends a second empty row.
+        e.insert_text("Alice");
+        e.split_block();
+        assert_eq!(e.doc().len(), 1);
+        assert_eq!(
+            e.doc().blocks[0].text,
+            "| Name | Score |\n| --- | ---: |\n| Alice |  |\n|  |  |"
+        );
+        // Press Enter again on the empty trailing row -> removes empty row and exits table.
+        e.split_block();
+        assert_eq!(e.doc().len(), 2);
+        assert_eq!(e.doc().blocks[0].kind(), BlockKind::Table);
+        assert_eq!(
+            e.doc().blocks[0].text,
+            "| Name | Score |\n| --- | ---: |\n| Alice |  |"
+        );
+        assert_eq!(e.doc().blocks[1].kind(), BlockKind::Paragraph);
+        assert_eq!(e.caret().block, e.doc().blocks[1].id);
     }
 }

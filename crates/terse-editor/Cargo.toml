@@ -1,6 +1,6 @@
 [package]
 name = "terse-editor"
-description = "Terse headless editor engine: structured document model, transactions, history, input rules, markdown IO"
+description = "Terse headless editor engine: structured document model, transactions, history, clipboard, and annotated Markdown interchange"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,4 +8,5 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+magimark = { workspace = true }
 unicode-segmentation = { workspace = true }

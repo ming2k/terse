@@ -1,7 +1,6 @@
 """Shared entry point for worktree setup, graph checks, Git hooks, and with-optics.sh."""
 
 import os
-from pathlib import Path
 import subprocess
 import sys
 
@@ -43,7 +42,7 @@ def worktree(command, expected=None):
     if command == "setup":
         optics.run("git", "config", "extensions.worktreeConfig", "true")
         optics.run("git", "config", "--worktree", "core.hooksPath", ".githooks")
-    print(mode, local or " ".join(resolved))
+    print(mode, local or resolved)
 
 
 def main(command="", *args):
@@ -53,19 +52,12 @@ def main(command="", *args):
         worktree(command, "release")
     elif command == "mode" and not args:
         print("local" if optics.local_checkout() else "release")
-    elif command == "ci-optics" and len(args) == 1:
-        src = Path(args[0]).resolve()
-        tag, revision = optics.resolve_optics(None)
-        optics.compile_release(
-            src, src / "build", Path("/usr/local"), tag, revision, os.environ
-        )
     elif command == "exec" and args:
         env = optics.build_env(optics.local_checkout(), for_command=True)
-        env["TERSE_OPTICS_READY"] = "1"
         os.execvpe(args[0], args, env)
     else:
         raise ValueError(
-            "use setup, doctor, verify-graph, mode, ci-optics <src>, or with-optics.sh COMMAND [ARGS...]"
+            "use setup, doctor, verify-graph, mode, or with-optics.sh COMMAND [ARGS...]"
         )
 
 

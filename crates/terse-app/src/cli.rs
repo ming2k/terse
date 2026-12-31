@@ -1,12 +1,8 @@
 //! Command-line parsing for terse.
 //!
-//! Hand-rolled after wisp's `cli.rs` rather than pulling in `clap` — the
-//! surface is tiny (a couple of flags) and the binary already links a heavy
-//! GPU stack, so a zero-dep parser keeps startup fast. The usage text is the
-//! single source of truth: [`USAGE`] is printed for `--help`, `-h`, unknown
-//! arguments, and parsing failures, so help and errors can never drift.
+//! Help and usage errors share [`USAGE`]. Paths stay in their native OS encoding.
 //!
-//! Exit codes follow the BSD `sysexits.h` convention where it lines up:
+//! Exit codes
 //!   - `0`  success (including `--help` / `--version`)
 //!   - `1`  runtime failure (store open failure, GPU init failure, I/O)
 //!   - `2`  usage error (unknown argument, missing required value)
@@ -25,8 +21,12 @@ USAGE:
     terse --verify-strict PATH      Also fail on unresolved attachment references.
     terse --backup PATH NEW_FILE    Create a verified, standalone snapshot.
     terse --restore PATH NEW_FILE   Restore a snapshot to a new workspace file.
+    terse --reindex-copy SOURCE NEW_FILE
+                                    Rebuild titles and search in a verified new copy.
     terse --version, -V             Print the version and exit.
     terse --help, -h                Show this message.
+
+Prefix a filename that starts with a dash with ./ (for example ./--help).
 
 ENV:
     RUST_LOG=terse=info             Logging verbosity (debug/info/warn/error).
@@ -44,13 +44,17 @@ pub enum Command {
         path: std::path::PathBuf,
         strict: bool,
     },
+    ReindexCopy {
+        source: std::path::PathBuf,
+        destination: std::path::PathBuf,
+    },
     Copy {
         source: std::path::PathBuf,
         destination: std::path::PathBuf,
     },
 }
 
-/// Parse `std::env::args`. On a usage error, prints the message + [`USAGE`]
+/// Parse `std::env::args_os`. On a usage error, prints the message + [`USAGE`]
 /// to stderr and exits with code 2. On `--help`/`-h`, prints to stdout and
 /// exits 0 — so the returned [`Command`] never includes a "Help" variant.
 pub fn parse() -> Command {
@@ -60,7 +64,7 @@ pub fn parse() -> Command {
     };
     let mut path = || {
         args.next()
-            .filter(|p| !p.is_empty())
+            .filter(|p| !p.is_empty() && !p.as_encoded_bytes().starts_with(b"-"))
             .unwrap_or_else(|| usage_error("missing path"))
             .into()
     };
@@ -78,6 +82,10 @@ pub fn parse() -> Command {
         Some(mode @ ("--verify" | "--verify-strict")) => Command::Verify {
             path: path(),
             strict: mode == "--verify-strict",
+        },
+        Some("--reindex-copy") => Command::ReindexCopy {
+            source: path(),
+            destination: path(),
         },
         Some("--backup" | "--restore") => Command::Copy {
             source: path(),
@@ -113,6 +121,7 @@ mod tests {
             "--verify-strict",
             "--backup",
             "--restore",
+            "--reindex-copy",
             "--help",
             "--version",
             "-h",

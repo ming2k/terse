@@ -81,7 +81,7 @@ class PersistenceGateTests(unittest.TestCase):
             gate.check_contract("HEAD")
 
     def test_missing_case_is_not_offset_by_extra_successes(self):
-        passing = [f"test {t} ... ok" for t in gate.CORE]
+        passing = [f"test {t} ... ok" for t in gate.CORE | gate.EDITOR_CORE]
         gate.check_results("\n".join(passing), False)
         with self.assertRaisesRegex(ValueError, "missing successful"):
             gate.check_results("\n".join(passing), True)
@@ -89,12 +89,52 @@ class PersistenceGateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing successful"):
             gate.check_results("\n".join(incomplete), False)
 
+    def test_full_run_needs_an_executed_graphics_contract(self):
+        self.assertEqual(gate.test_environment(self.root, full=True)["TERSE_REQUIRE_GRAPHICS_TESTS"], "1")
+        required = gate.CORE | gate.DESKTOP | gate.EDITOR_CORE | gate.EDITOR_DESKTOP
+        missing = "editor_view::pixel_tests::selected_separators_paint_once_even_when_both_local_ranges_are_empty"
+        passing = [f"test {t} ... ok" for t in required - {missing}]
+        with self.assertRaisesRegex(ValueError, "missing successful editing tests"):
+            gate.check_results("\n".join(passing + [f"test {missing} ... ignored"]), True)
+        gate.check_results("\n".join(passing + [f"test {missing} ... ok"]), True)
+
     def test_shipping_graph_rejects_test_only_connection_access(self):
         with (
             patch.object(subprocess, "check_output", return_value='terse-store feature "test-support"'),
             self.assertRaisesRegex(ValueError, "test-only"),
         ):
             gate.run_suite(False)
+
+    def test_architecture_boundaries_reject_forbidden_crate_edges(self):
+        def fake_tree(violation):
+            def _run(cmd, **_kwargs):
+                pkg = cmd[cmd.index("-p") + 1]
+                trees = {
+                    "magimark": "magimark v0.1.0\n",
+                    "terse-editor": "terse-editor v0.1.1\nmagimark v0.1.0\n",
+                    "terse-render": "terse-render v0.1.1\nmagimark v0.1.0\noptics-gfx v0.0.139\n",
+                }
+                trees.update(violation)
+                return trees[pkg]
+            return _run
+
+        with patch.object(subprocess, "check_output", side_effect=fake_tree({})):
+            gate.check_architecture_boundaries()
+
+        for violation, expected in (
+            ({"magimark": "magimark v0.1.0\nunicode-segmentation v1.0.0\n"}, "INV-ARCH-05"),
+            ({"terse-editor": "terse-editor v0.1.1\noptics-gfx v0.0.139\n"}, "INV-ARCH-02"),
+            ({"terse-render": "terse-render v0.1.1\nterse-store v0.1.1\n"}, "INV-ARCH-06"),
+            ({"terse-render": "terse-render v0.1.1\nterse-editor v0.1.1\n"}, "INV-ARCH-06"),
+            ({"terse-editor": "terse-editor v0.1.1\nportico-window-sys v0.0.2\n"}, "INV-ARCH-02"),
+            ({"terse-render": "terse-render v0.1.1\nportico-render-sys v0.0.2\n"}, "INV-ARCH-06"),
+            ({"terse-render": "terse-render v0.1.1\nportico-ui v0.0.2\n"}, "INV-ARCH-06"),
+        ):
+            with (
+                patch.object(subprocess, "check_output", side_effect=fake_tree(violation)),
+                self.assertRaisesRegex(ValueError, expected),
+            ):
+                gate.check_architecture_boundaries()
 
     def test_redirects_profile_without_losing_the_toolchain(self):
         profile = self.root / "profile"

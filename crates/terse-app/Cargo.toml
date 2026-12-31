@@ -1,6 +1,6 @@
 [package]
 name = "terse-app"
-description = "Terse desktop client: Optics notes sidebar and Markdown editor"
+description = "Terse desktop client: Portico notes sidebar and Markdown editor"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,12 +12,13 @@ name = "terse"
 path = "src/main.rs"
 
 [dependencies]
+magimark = { workspace = true }
 terse-editor = { workspace = true }
 terse-store = { workspace = true }
 terse-render = { workspace = true }
-optics-app = { workspace = true }
-optics-window = { workspace = true }
-optics-ui = { workspace = true }
+portico-app = { workspace = true }
+portico-window = { workspace = true }
+portico-ui = { workspace = true }
 optics-gfx = { workspace = true }
 log = { workspace = true }
 env_logger = { workspace = true }

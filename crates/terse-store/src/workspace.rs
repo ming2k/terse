@@ -197,17 +197,28 @@ fn search_ids_differ(conn: &Connection) -> Result<bool> {
 
 /// Unresolved source URIs are legal. Missing or changed *managed* bytes are not.
 pub(crate) fn validate(conn: &Connection) -> Result<BlobVerification> {
+    check_snapshot(conn, SearchCheck::RequireCurrent)
+}
+
+enum SearchCheck {
+    RequireCurrent,
+    BeforeReindex,
+}
+
+/// Even an explicit reindex needs a structurally valid current workspace
+/// and verified attachments. Only derived search data may be stale.
+fn check_snapshot(conn: &Connection, search: SearchCheck) -> Result<BlobVerification> {
     if schema::probe(conn)? != Some(SCHEMA_VERSION) {
         return Err(StoreError::SchemaUnrecognised);
     }
     match assess(conn, true)? {
         Health::Damaged(msg) => return Err(StoreError::Corrupt(msg)),
-        Health::IndexNeedsRebuild => {
+        Health::IndexNeedsRebuild if matches!(search, SearchCheck::RequireCurrent) => {
             return Err(StoreError::Conflict(
                 "rebuild search before publishing a snapshot",
             ));
         }
-        Health::Healthy => {}
+        Health::Healthy | Health::IndexNeedsRebuild => {}
     }
     let report = blobs::verify(conn)?;
     if let Some(hash) = report
@@ -441,7 +452,11 @@ impl Store {
 
     /// Publish a self-contained, checked database at a new destination.
     pub fn backup_to(&self, path: &Path) -> Result<()> {
-        snapshot(&self.conn, &user_target(path)?, Some(&self.workspace_id))?;
+        snapshot(
+            &self.conn,
+            &user_target(path)?,
+            Snapshot::Backup(&self.workspace_id),
+        )?;
         Ok(())
     }
 
@@ -449,15 +464,30 @@ impl Store {
     pub fn restore_from(backup: &Path, destination: &Path) -> Result<()> {
         let target = user_target(destination)?;
         let src = readonly(backup)?;
-        snapshot(&src, &target, None)?;
+        snapshot(&src, &target, Snapshot::Restore)?;
         Ok(())
     }
+
+    /// Rebuild titles and both search indexes in a new, verified workspace.
+    /// The input may be a reserved snapshot. Never open it for writing.
+    pub fn reindex_copy(source: &Path, destination: &Path) -> Result<()> {
+        let target = user_target(destination)?;
+        let src = readonly(source)?;
+        snapshot(&src, &target, Snapshot::Reindex)?;
+        Ok(())
+    }
+}
+
+enum Snapshot<'a> {
+    Backup(&'a str),
+    Restore,
+    Reindex,
 }
 
 fn snapshot(
     src: &Connection,
     destination: &Path,
-    expected_id: Option<&str>,
+    operation: Snapshot<'_>,
 ) -> Result<BlobVerification> {
     if occupied(destination)? {
         return Err(StoreError::Conflict("destination already exists"));
@@ -466,10 +496,20 @@ fn snapshot(
     let (file, mut db) = stage(destination)?;
     copy_database(src, &mut db)?;
     standalone(&db)?;
-    if let Some(id) = expected_id {
-        if identity(&db)? != id {
+    match operation {
+        Snapshot::Backup(id) if identity(&db)? != id => {
             return Err(StoreError::Conflict("workspace changed during backup"));
         }
+        Snapshot::Reindex => {
+            // Preflight the exact SQLite image copied above, including committed
+            // WAL data. Repair only this private file and verify it again below
+            // through the same read-only path used by every publication.
+            let tx = db.transaction()?;
+            check_snapshot(&tx, SearchCheck::BeforeReindex)?;
+            schema::rebuild_search_index(&tx)?;
+            tx.commit()?;
+        }
+        Snapshot::Restore | Snapshot::Backup(_) => {}
     }
     drop(db);
     let report = Store::verify_file(file.path())?;
@@ -512,7 +552,7 @@ impl BackupReader {
     pub fn backup_to(&self, path: &Path) -> Result<()> {
         // SQLite establishes a consistent read snapshot for the backup
         // step. Release that snapshot before validating the private copy.
-        snapshot(&self.conn, &user_target(path)?, Some(&self.id))?;
+        snapshot(&self.conn, &user_target(path)?, Snapshot::Backup(&self.id))?;
         Ok(())
     }
 
@@ -521,7 +561,7 @@ impl BackupReader {
             .conn
             .query_row("SELECT lower(hex(randomblob(8)))", [], |r| r.get(0))?;
         let target = sibling(&self.path, &format!(".pre-gc-{nonce}.sqlite"));
-        snapshot(&self.conn, &target, Some(&self.id))?;
+        snapshot(&self.conn, &target, Snapshot::Backup(&self.id))?;
         Ok(target)
     }
 
@@ -560,7 +600,7 @@ impl BackupReader {
         let path = self
             .rolling_directory()?
             .join(format!("snapshot-{timestamp:020}.sqlite"));
-        let report = snapshot(&self.conn, &path, Some(&self.id))?;
+        let report = snapshot(&self.conn, &path, Snapshot::Backup(&self.id))?;
         Ok((path, report))
     }
 

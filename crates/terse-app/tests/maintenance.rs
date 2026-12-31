@@ -1,4 +1,5 @@
 //! Exercise maintenance through the shipped entry point without a window.
+use std::path::Path;
 use std::process::Command;
 use tempfile::tempdir;
 use terse_store::Store;
@@ -23,6 +24,17 @@ fn maintenance_commands_are_headless_and_refuse_overwrite() {
             String::from_utf8_lossy(&out.stderr)
         );
     };
+    for args in [
+        &["--create", "--help"][..],
+        &["--db", "--version"],
+        &["--verify", "-h"],
+        &["--restore", "source.db", "--create"],
+    ] {
+        assert_eq!(run(args).status.code(), Some(2), "{args:?}");
+    }
+    assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+    ok(&["--create", "./--help"]);
+    ok(&["--verify", "./--help"]);
     ok(&["--create", "notes.db"]);
     let s = Store::open_existing(&tmp.path().join("notes.db")).unwrap();
     let id = s.create_document().unwrap();
@@ -60,37 +72,38 @@ fn maintenance_commands_are_headless_and_refuse_overwrite() {
     );
 }
 
+fn run_cli(host: &Path, op: &str, paths: &[&Path], exit: i32) {
+    let out = Command::new(env!("CARGO_BIN_EXE_terse"))
+        .current_dir(host)
+        .env("HOME", host)
+        .env("XDG_DATA_HOME", host)
+        .env("XDG_CONFIG_HOME", host)
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .arg(op)
+        .args(paths)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(exit),
+        "{op} {paths:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// Exercise the same binary a recovery operator receives. No window, no
 /// default workspace, and no dependency on an existing desktop profile.
 #[test]
 fn isolated_recovery_drill_preserves_content_and_rejects_damaged_copies() {
     use std::fs;
-    use std::path::Path;
     use terse_store::{BlobHash, CaptureIntent};
 
     let host = tempdir().unwrap();
     let origin = tempdir().unwrap();
     let archive = tempdir().unwrap();
     let recovery = tempdir().unwrap();
-    let cli = |op: &str, paths: &[&Path], exit: i32| {
-        let out = Command::new(env!("CARGO_BIN_EXE_terse"))
-            .current_dir(host.path())
-            .env("HOME", host.path())
-            .env("XDG_DATA_HOME", host.path())
-            .env("XDG_CONFIG_HOME", host.path())
-            .env_remove("DISPLAY")
-            .env_remove("WAYLAND_DISPLAY")
-            .arg(op)
-            .args(paths)
-            .output()
-            .unwrap();
-        assert_eq!(
-            out.status.code(),
-            Some(exit),
-            "{op} {paths:?} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    };
+    let cli = |op, paths: &[&Path], exit| run_cli(host.path(), op, paths, exit);
     let db = origin.path().join("研究 notes.sqlite");
     let snap = archive.path().join("archive.sqlite");
     let dst = recovery.path().join("recovered.sqlite");
@@ -165,8 +178,91 @@ fn isolated_recovery_drill_preserves_content_and_rejects_damaged_copies() {
     cli("--verify-strict", &[&damaged], 1);
     cli("--restore", &[&damaged, &unused], 1);
     cli("--backup", &[&damaged, &unused], 1);
+    cli("--reindex-copy", &[&damaged, &unused], 1);
     assert!(!unused.exists());
     assert_eq!(fs::read(&damaged).unwrap(), before);
     assert_eq!(fs::read(&snap).unwrap(), original);
+    assert_eq!(fs::read_dir(host.path()).unwrap().count(), 0);
+}
+
+/// A v7 title derived before explicit Unicode rows were recognised can be
+/// stale even when the FTS row IDs, block bytes and media all match.
+#[test]
+fn reindex_copy_repairs_legacy_titles_without_touching_the_source() {
+    use std::fs;
+    use terse_store::CaptureIntent;
+
+    let host = tempdir().unwrap();
+    let dir = tempdir().unwrap();
+    let cli = |op, paths: &[&Path], exit| run_cli(host.path(), op, paths, exit);
+    let input = dir.path().join("source.sqlite");
+    let store = Store::create(&input).unwrap();
+    let identity = store.workspace_id().to_owned();
+    let note = store.create_document().unwrap();
+    let mut doc = store.load_document(note).unwrap().unwrap();
+    doc.blocks[0].text = "# title\u{2028}row ###".into();
+    assert_eq!(doc.title(), "title row ###");
+    let hash = store
+        .put_blob(b"preserved", "image/png", None)
+        .unwrap()
+        .hash;
+    let id = doc.reserve_id();
+    doc.blocks.push(terse_editor::Block::new(
+        id,
+        format!("![keep]({})", hash.uri()),
+    ));
+    doc.reserve_id(); // A deleted block's identity must stay reserved.
+    let version = store.save_document(&doc).unwrap().version();
+    let capture = store
+        .add_capture("inboxmatch", CaptureIntent::JustSave)
+        .unwrap();
+    let trashed = store.create_document().unwrap();
+    store.trash_document(trashed).unwrap();
+    store.set_setting("settings.future", "keep").unwrap();
+    let old = dir.path().join("legacy.sqlite");
+    store.backup_to(&old).unwrap();
+    drop(store);
+    // Simulate the old formatter. Membership is correct and no source is altered.
+    rusqlite::Connection::open(&old)
+        .unwrap()
+        .execute_batch(
+            "UPDATE documents SET title='title row' WHERE status='active';
+         UPDATE documents_fts SET title='title row';",
+        )
+        .unwrap();
+    let archive = dir.path().join("notes.backups");
+    fs::create_dir(&archive).unwrap();
+    let src = archive.join("旧 snapshot.sqlite");
+    fs::rename(old, &src).unwrap();
+    let before = fs::read(&src).unwrap();
+    let dst = dir.path().join("new.sqlite");
+    cli("--verify", &[&src], 1);
+    cli("--verify-strict", &[&src], 1);
+    cli("--restore", &[&src, &dst], 1);
+    cli("--backup", &[&src, &dst], 1);
+    assert!(!dst.exists());
+    cli("--reindex-copy", &[&src], 2);
+    cli("--reindex-copy", &[&src, &dst], 0);
+    cli("--verify-strict", &[&dst], 0);
+    let repaired = fs::read(&dst).unwrap();
+    cli("--reindex-copy", &[&src, &dst], 1);
+    assert_eq!(fs::read(&dst).unwrap(), repaired);
+    assert_eq!(fs::read(&src).unwrap(), before);
+    assert_eq!(fs::read_dir(&archive).unwrap().count(), 1);
+    let reopened = Store::open_existing(&dst).unwrap();
+    assert_eq!(reopened.workspace_id(), identity);
+    let loaded = reopened.load_document(note).unwrap().unwrap();
+    assert_eq!(loaded.blocks, doc.blocks);
+    assert_eq!(loaded.next_block_id(), doc.next_block_id());
+    assert_eq!(loaded.base_version, version);
+    assert_eq!(reopened.list_documents().unwrap()[0].title, "title row ###");
+    assert_eq!(reopened.search_documents("title").unwrap()[0].id, note.0);
+    assert_eq!(reopened.list_trashed().unwrap()[0].id, trashed);
+    assert_eq!(reopened.search("inboxmatch").unwrap()[0].id, capture);
+    assert_eq!(reopened.read_blob(&hash).unwrap(), b"preserved");
+    assert_eq!(
+        reopened.get_setting("settings.future").unwrap().as_deref(),
+        Some("keep")
+    );
     assert_eq!(fs::read_dir(host.path()).unwrap().count(), 0);
 }

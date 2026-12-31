@@ -12,7 +12,7 @@
 - Use disposable synthetic workspaces for fault injection, migration tests
   and recovery drills. Keep historical SQL fixtures intact. Add the new
   fixture and replay coverage with each format change.
-- The [persistence checks](docs/dev/persistence-guardrails.md) cover
+- The [persistence checks](docs/dev/standards/persistence-guardrails.md) cover
   migrations, writes, recovery and fixture history. Run the core checks for
   store or editor changes and the full checks for desktop or CLI changes.
   Run `docgov check` for documentation changes.

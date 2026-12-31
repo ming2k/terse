@@ -395,7 +395,25 @@ pub(crate) fn document_ref_strings(conn: &Connection, doc_id: DocId) -> Result<V
     Ok(out)
 }
 
-/// Called inside `documents::delete_forever` after the document row (and its
+/// Return all distinct blob hash strings currently referenced by trashed documents.
+pub(crate) fn trashed_document_ref_strings(conn: &Connection) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT DISTINCT db.blob_hash
+           FROM document_blobs db
+           JOIN documents d ON d.id = db.document_id
+          WHERE d.status = 'trashed'
+          ORDER BY db.blob_hash",
+    )?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+/// Called inside `documents::delete_forever` and `documents::empty_trash` after
+/// the document row(s) (and their cascaded `document_blobs` rows) have been deleted.
 /// cascaded `document_blobs` rows) have been deleted.
 pub(crate) fn mark_unreferenced_if_unused(tx: &Transaction, hashes: &[String]) -> Result<()> {
     if hashes.is_empty() {

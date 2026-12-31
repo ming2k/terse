@@ -1,6 +1,6 @@
 [package]
 name = "terse-render"
-description = "Terse rendering layer over optics-gfx / optics-text: theme, color, text engine, line layout"
+description = "Standalone Optics Markdown layout and GPU rendering engine over optics-gfx / optics-text"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,6 +8,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+magimark = { workspace = true }
 unicode-segmentation = { workspace = true }
 optics-gfx = { workspace = true }
 optics-text = { workspace = true }

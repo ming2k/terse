@@ -2,10 +2,13 @@
 //! table).
 
 /// The body text size, in logical pixels, the editor starts at.
-pub const DEFAULT_FONT_SIZE: f32 = 17.0;
+pub const DEFAULT_FONT_SIZE: f32 = 16.0;
 /// The smallest / largest body text size the UI offers.
 pub const MIN_FONT_SIZE: f32 = 12.0;
 pub const MAX_FONT_SIZE: f32 = 28.0;
+
+/// Body leading presets shared by validation and the preferences panel.
+pub const LINE_HEIGHTS: [f32; 4] = [1.4, 1.5, 1.7, 2.0];
 
 /// How the colour scheme is chosen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -87,7 +90,7 @@ impl Default for Settings {
             theme_mode: ThemeMode::default(),
             font_size: DEFAULT_FONT_SIZE,
             body_font: BodyFont::Sans,
-            line_height: 1.7,
+            line_height: 1.5,
             wide_page: false,
             compact_headings: false,
             accent_quotes: false,
@@ -109,7 +112,7 @@ impl Settings {
         } else {
             DEFAULT_FONT_SIZE
         };
-        if !matches!(self.line_height, 1.4 | 1.7 | 2.0) {
+        if !LINE_HEIGHTS.contains(&self.line_height) {
             self.line_height = Self::default().line_height;
         }
         self

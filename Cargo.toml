@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/magimark",
     "crates/terse-editor",
     "crates/terse-store",
     "crates/terse-render",
@@ -8,34 +9,23 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/ming2k/terse"
 rust-version = "1.85"
 
-# Optics graphics stack — official Rust bindings. Canonical and production
-# builds statically link the Optics archives by default via the `static` Cargo
-# feature so shipped binaries carry no runtime dependency on a pre-1.0 Optics
-# SONAME (`scripts/check-optics-link.sh --expect static`). System libraries
-# (libc, Vulkan loader, Wayland client, font stack) stay dynamically linked in
-# all modes.
-#
-# A linked development worktree copies `.cargo/optics-local.toml` to
-# `.cargo/config.toml`. That file patches every Optics crate to the sibling
-# `../optics/crates/*` checkout, points the `-sys` build scripts at
-# `OPTICS_SOURCE_DIR` / `OPTICS_BUILD_DIR`, and sets `[env] OPTICS_DYNAMIC = "1"`
-# for fast shared-library iteration without version skew between Rust bindings
-# and native C libraries. `.githooks/pre-commit` keeps the locally patched
-# `Cargo.lock` out of commits; the primary `main` worktree owns the canonical
-# lockfile. See `docs/dev/local-worktree.md`.
+# Match Portico's exact Optics revision so Cargo unifies the native bindings.
+# Release builds link both frameworks statically. Local development overrides
+# both sources and link mode via .cargo/optics-local.toml.
 [workspace.dependencies]
-optics-app = { git = "https://github.com/ming2k/optics", tag = "v0.0.122", features = ["static"] }
-optics-window = { git = "https://github.com/ming2k/optics", tag = "v0.0.122", features = ["static"] }
-optics-ui = { git = "https://github.com/ming2k/optics", tag = "v0.0.122", features = ["static"] }
-optics-gfx = { git = "https://github.com/ming2k/optics", tag = "v0.0.122", features = ["static"] }
-optics-text = { git = "https://github.com/ming2k/optics", tag = "v0.0.122", features = ["static"] }
+portico-app = { git = "https://github.com/formastack/portico", rev = "adc7470f8cba3889870ae1369d39ebc4e64fc431", version = "=0.0.2", features = ["static"] }
+portico-window = { git = "https://github.com/formastack/portico", rev = "adc7470f8cba3889870ae1369d39ebc4e64fc431", version = "=0.0.2", features = ["static"] }
+portico-ui = { git = "https://github.com/formastack/portico", rev = "adc7470f8cba3889870ae1369d39ebc4e64fc431", version = "=0.0.2", features = ["static"] }
+optics-gfx = { git = "https://github.com/formastack/optics", rev = "a181fd66a7b53e20963caf0729915c6092ce3126", version = "=0.0.139", features = ["static"] }
+optics-text = { git = "https://github.com/formastack/optics", rev = "a181fd66a7b53e20963caf0729915c6092ce3126", version = "=0.0.139", features = ["static"] }
 
+magimark = { path = "crates/magimark" }
 terse-editor = { path = "crates/terse-editor" }
 terse-store = { path = "crates/terse-store" }
 terse-render = { path = "crates/terse-render" }
@@ -43,7 +33,7 @@ terse-render = { path = "crates/terse-render" }
 # Shared build-script plumbing (Meson-tree discovery, pkg-config probing,
 # shared-or-static selection and rpath relay) for the `-sys` crates behind the
 # Optics wrappers. Used by `terse-app` / `terse-render` build scripts.
-optics-build = { git = "https://github.com/ming2k/optics", tag = "v0.0.122" }
+optics-build = { git = "https://github.com/formastack/optics", rev = "a181fd66a7b53e20963caf0729915c6092ce3126", version = "=0.0.139" }
 
 rusqlite = { version = "0.40.2", features = ["bundled", "backup", "fallible_uint"] }
 sha2 = "0.10.9"

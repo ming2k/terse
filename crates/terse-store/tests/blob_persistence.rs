@@ -128,6 +128,58 @@ fn trashed_documents_protect_their_blobs_until_deleted_forever() {
 }
 
 #[test]
+fn empty_trash_releases_unshared_blobs_and_preserves_active_references() {
+    let store = Store::open_memory().unwrap();
+
+    let trash_only = store
+        .put_blob(b"trashed-photo", "image/jpeg", None)
+        .unwrap();
+    let shared = store.put_blob(b"shared-photo", "image/jpeg", None).unwrap();
+
+    let active_id = store.create_document().unwrap();
+    save_body(&store, active_id, &format!("![]({})", shared.hash.uri()));
+
+    let trashed_1 = store.create_document().unwrap();
+    save_body(
+        &store,
+        trashed_1,
+        &format!("![]({}) ![]({})", trash_only.hash.uri(), shared.hash.uri()),
+    );
+    let trashed_2 = store.create_document().unwrap();
+    save_body(
+        &store,
+        trashed_2,
+        &format!("![]({})", trash_only.hash.uri()),
+    );
+
+    store.trash_document(trashed_1).unwrap();
+    store.trash_document(trashed_2).unwrap();
+
+    assert_eq!(store.empty_trash().unwrap(), 2);
+    assert!(
+        store
+            .blob_meta(&trash_only.hash)
+            .unwrap()
+            .unwrap()
+            .unreferenced_at
+            .is_some()
+    );
+    assert!(
+        store
+            .blob_meta(&shared.hash)
+            .unwrap()
+            .unwrap()
+            .unreferenced_at
+            .is_none()
+    );
+
+    let report = store.gc_blobs(Duration::ZERO).unwrap();
+    assert_eq!(report.reaped_blobs, 1);
+    assert!(store.blob_meta(&trash_only.hash).unwrap().is_none());
+    assert_eq!(store.read_blob(&shared.hash).unwrap(), b"shared-photo");
+}
+
+#[test]
 fn shared_blob_survives_until_last_referencing_document_is_gone() {
     let store = Store::open_memory().unwrap();
 

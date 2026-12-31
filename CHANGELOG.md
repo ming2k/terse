@@ -6,6 +6,56 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.2] — 2026-12-31
+
+### Added
+
+- Recover a workspace with outdated titles or search indexes using
+  `terse --reindex-copy SOURCE NEW_FILE`. The source stays read-only.
+- Register the Linux launcher and application icon with `scripts/install-desktop.sh`.
+
+### Changed
+
+- Statically link Optics v0.0.139 and Portico v0.0.2 for the Linux desktop.
+- Share Markdown parsing and layout between the editor and read-only previews.
+  Refresh image previews when the host changes how it handles a URI.
+- Preserve dividers, table headers, fence whitespace and combined characters
+  when editing across a line break. Keep Wayland primary selection paste
+  bound to the editor and reject late replies after focus moves.
+- Highlight selected line breaks, including the separator between two blocks.
+  Keep combined characters intact during word selection and deletion. Fix
+  crashes when toggling inline formatting beside multibyte text.
+- Keep image paths literal in code and display math. Cancel stale clipboard
+  requests and warn before an oversized cut or potentially truncated paste.
+- Preserve available undo steps after branching and avoid repeated scans
+  when selecting densely formatted text.
+- Paste ordinary multiline text directly at the caret without extra blank
+  lines or repeated list markers. Structured Markdown stays in separate blocks.
+- Refined light and dark themes, selected controls, settings and text contrast.
+  The notes panel starts at 212 px and remains resizable.
+- Default to 16 px body text with 1.5 line height. Keep saved choices. Scale
+  headings and the centred text column with zoom and preserve explicit blank lines.
+- Keep mixed Chinese and Latin text closer together. Proportional text
+  adds 0.06 em at script changes, 0.02 em between Latin letters and
+  0.03 em between CJK letters. Preserve typed spaces, kerning, ligatures
+  and monospaced code spacing.
+- Balance the slim document caret between visible strokes on the pixel
+  grid. Paint it beneath glyphs and keep clicks, selection and input
+  methods aligned to the original insertion point.
+- Use 14 px fenced code at default zoom. Keep command options together when
+  space permits. Unlabeled blocks and logs use one text colour. Shell syntax
+  highlighting leaves numeric arguments and session IDs plain.
+- Added **Copy code** on hover and in the command palette. Fixed pointer
+  positions inside emoji sequences and task text shifting on completion.
+- Use platform shortcuts, follow system theme changes in Auto mode and
+  announce status notices. Open the command palette with **Ctrl+K**.
+- Refresh the images in view after resizing or reflow. Avoid repeatedly
+  loading missing attachments when the preview cache is full.
+- Keep exported image links usable when filenames contain URL escapes.
+  Recognize SVG headers containing multibyte text at the scan boundary.
+- Reject options in place of workspace paths before creating files.
+  Use `./-notes.sqlite` for a relative path beginning with a dash.
+
 ## [0.1.1] — 2026-12-24
 
 ### Upgrade notes

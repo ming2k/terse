@@ -4,173 +4,13 @@
 //! primitive operates directly on UTF-8 byte offsets within `Block::text` and
 //! snaps to char / grapheme boundaries so slicing can never panic.
 
-use unicode_segmentation::UnicodeSegmentation;
-
 use crate::model::{Block, BlockId, BlockKind, Doc};
-use crate::span::SpanKind;
-
-/// A position inside a document: a block id plus a UTF-8 byte offset within
-/// that block's `text`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Position {
-    pub block: BlockId,
-    pub offset: usize,
-}
-
-impl Position {
-    #[inline]
-    pub const fn new(block: BlockId, offset: usize) -> Self {
-        Self { block, offset }
-    }
-}
-
-/// A zero-based column in the original Markdown. Each extended grapheme
-/// cluster occupies one stop, including indentation and syntax characters.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SourceColumn(usize);
-
-impl SourceColumn {
-    pub fn at(line: &str, offset: usize) -> Self {
-        Self(line[..floor_boundary(line, offset)].graphemes(true).count())
-    }
-
-    /// Clamp only the destination. The original column survives short lines.
-    pub fn offset(self, line: &str) -> usize {
-        line.grapheme_indices(true)
-            .nth(self.0)
-            .map_or(line.len(), |(i, _)| i)
-    }
-}
-
-/// An anchor–focus selection. When `anchor == focus`, the selection is a
-/// collapsed caret.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Selection {
-    pub anchor: Position,
-    pub focus: Position,
-}
-
-impl Selection {
-    #[inline]
-    pub const fn caret(pos: Position) -> Self {
-        Self {
-            anchor: pos,
-            focus: pos,
-        }
-    }
-
-    #[inline]
-    pub fn is_caret(&self) -> bool {
-        self.anchor == self.focus
-    }
-
-    /// Resolve document order once, then clip to each block in constant time.
-    pub fn coverage(self, doc: &Doc) -> impl Fn(usize, &crate::model::Block) -> Option<Selection> {
-        let (start, end) = self.ordered(doc);
-        let bounds = doc.index_of(start.block).zip(doc.index_of(end.block));
-        move |i, block| {
-            let (a, b) = bounds?;
-            (a <= i && i <= b).then(|| Selection {
-                anchor: Position::new(block.id, if i == a { start.offset } else { 0 }),
-                focus: Position::new(block.id, if i == b { end.offset } else { block.text.len() }),
-            })
-        }
-    }
-
-    /// Return `(start, end)` ordered in document order.
-    pub fn ordered(&self, doc: &Doc) -> (Position, Position) {
-        if self.anchor.block == self.focus.block {
-            if self.anchor.offset <= self.focus.offset {
-                (self.anchor, self.focus)
-            } else {
-                (self.focus, self.anchor)
-            }
-        } else {
-            let ai = doc.index_of(self.anchor.block).unwrap_or(0);
-            let fi = doc.index_of(self.focus.block).unwrap_or(0);
-            if ai <= fi {
-                (self.anchor, self.focus)
-            } else {
-                (self.focus, self.anchor)
-            }
-        }
-    }
-}
-
-/// Horizontal movement direction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Dir {
-    Left,
-    Right,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WordClass {
-    Space,
-    Word,
-    Punct,
-}
-
-#[inline]
-fn word_class(c: char) -> WordClass {
-    if c.is_whitespace() {
-        WordClass::Space
-    } else if c.is_alphanumeric() || c == '_' {
-        WordClass::Word
-    } else {
-        WordClass::Punct
-    }
-}
-
-/// Snap `offset` down to a valid UTF-8 char boundary in `text`, clamped to
-/// `text.len()`.
-#[inline]
-fn floor_boundary(text: &str, offset: usize) -> usize {
-    let mut off = offset.min(text.len());
-    while off > 0 && !text.is_char_boundary(off) {
-        off -= 1;
-    }
-    let mut cursor = unicode_segmentation::GraphemeCursor::new(off, text.len(), true);
-    if cursor.is_boundary(text, 0) == Ok(false) {
-        return cursor.prev_boundary(text, 0).ok().flatten().unwrap_or(0);
-    }
-    off
-}
-
-/// Return the `(start, end)` UTF-8 byte range of the word (or contiguous
-/// same-class run) surrounding `offset` in `text`. Used for double-click word
-/// selection.
-pub fn word_range(text: &str, offset: usize) -> (usize, usize) {
-    if text.is_empty() {
-        return (0, 0);
-    }
-    let off = floor_boundary(text, offset);
-    let (probe, ch) = if let Some(c) = text[off..].chars().next() {
-        (off, c)
-    } else if let Some((i, c)) = text[..off].char_indices().next_back() {
-        (i, c)
-    } else {
-        return (0, 0);
-    };
-    let cls = word_class(ch);
-    let mut start = probe;
-    while let Some((i, c)) = text[..start].char_indices().next_back() {
-        if word_class(c) == cls {
-            start = i;
-        } else {
-            break;
-        }
-    }
-    let mut end = probe + ch.len_utf8();
-    while let Some(c) = text[end..].chars().next() {
-        if word_class(c) == cls {
-            end += c.len_utf8();
-        } else {
-            break;
-        }
-    }
-    (start, end)
-}
+use crate::selection::SelectionBounds;
+pub use crate::selection::{Position, Selection};
+use crate::text_boundary::{self, after_splice, floor_boundary};
+pub use crate::text_boundary::{Dir, SourceColumn, word_range};
+use magimark::block::{self, BlockShape};
+use magimark::span::{self, SpanKind};
 
 /// Remove up to `levels` indentation levels (each 2 spaces or 1 tab) from the
 /// start of `block.text`. Returns the number of bytes removed.
@@ -224,8 +64,8 @@ impl Editor {
     }
 
     pub fn set_selection(&mut self, sel: Selection) {
-        self.sel.focus = self.snap_position(sel.focus);
-        self.sel.anchor = self.snap_position(sel.anchor);
+        self.sel = sel;
+        self.sanitize();
     }
 
     /// Collapse the selection onto the focus (caret).
@@ -233,28 +73,29 @@ impl Editor {
         self.sel.anchor = self.sel.focus;
     }
 
-    /// Clamp a position's offset to its block's text and snap it down to a
-    /// char boundary. Unknown blocks pass through (sanitize() drops them).
-    fn snap_position(&self, p: Position) -> Position {
-        let Some(b) = self.doc.get(p.block) else {
-            return p;
-        };
-        Position {
-            offset: floor_boundary(&b.text, p.offset),
-            ..p
-        }
-    }
-
     /// Caret position (== collapsed focus), or the focus if there's a range.
     pub fn caret(&self) -> Position {
         self.sel.focus
     }
 
-    /// Ensure the selection is a valid caret inside a real block; if not,
-    /// drop it to the start of the first block. Offsets are also snapped down
-    /// to char boundaries so later edits never slice mid-char.
+    /// Keep both endpoints on grapheme boundaries. A stale anchor must
+    /// never extend a selection into an unrelated block.
     pub fn sanitize(&mut self) {
-        let Some(b) = self.doc.get(self.sel.focus.block) else {
+        let snap = |p: Position| {
+            let block = self.doc.get(p.block)?;
+            Some(Position::new(
+                p.block,
+                floor_boundary(&block.text, p.offset),
+            ))
+        };
+        if let Some(focus) = snap(self.sel.focus) {
+            let anchor = if self.sel.is_caret() {
+                focus
+            } else {
+                snap(self.sel.anchor).unwrap_or(focus)
+            };
+            self.sel = Selection { anchor, focus };
+        } else {
             let first = self
                 .doc
                 .blocks
@@ -262,16 +103,7 @@ impl Editor {
                 .map(|b| b.id)
                 .unwrap_or(BlockId::ROOT);
             self.sel = Selection::caret(Position::new(first, 0));
-            return;
-        };
-        let off = floor_boundary(&b.text, self.sel.focus.offset);
-        self.sel.focus.offset = off;
-        let off2 = self
-            .doc
-            .get(self.sel.anchor.block)
-            .map(|b| floor_boundary(&b.text, self.sel.anchor.offset))
-            .unwrap_or(0);
-        self.sel.anchor.offset = off2;
+        }
     }
 
     // ----------------- queries used by the renderer -----------------
@@ -279,140 +111,42 @@ impl Editor {
     /// Byte offset after moving one grapheme in `dir` inside `block`'s text.
     /// A non-boundary or out-of-range `offset` is snapped/clamped first.
     pub fn move_offset(text: &str, offset: usize, dir: Dir) -> usize {
-        let offset = floor_boundary(text, offset);
-        match dir {
-            Dir::Left => text[..offset]
-                .grapheme_indices(true)
-                .next_back()
-                .map(|(i, _)| i)
-                .unwrap_or(0),
-            Dir::Right => text[offset..]
-                .graphemes(true)
-                .next()
-                .map(|g| offset + g.len())
-                .unwrap_or(offset),
-        }
+        text_boundary::move_offset(text, offset, dir)
     }
 
-    /// Move an offset within a block to the previous or next word boundary.
+    /// Move to the previous or next word boundary without splitting a cluster.
     pub fn move_word_offset(text: &str, offset: usize, dir: Dir) -> usize {
-        let offset = floor_boundary(text, offset);
-        match dir {
-            Dir::Left => {
-                if offset == 0 {
-                    return 0;
-                }
-                let mut cur = offset;
-                while let Some((i, c)) = text[..cur].char_indices().next_back() {
-                    if word_class(c) == WordClass::Space {
-                        cur = i;
-                    } else {
-                        break;
-                    }
-                }
-                if cur == 0 {
-                    return 0;
-                }
-                let Some((i, c)) = text[..cur].char_indices().next_back() else {
-                    return 0;
-                };
-                let target_class = word_class(c);
-                cur = i;
-                while let Some((i, c)) = text[..cur].char_indices().next_back() {
-                    if word_class(c) == target_class {
-                        cur = i;
-                    } else {
-                        break;
-                    }
-                }
-                cur
-            }
-            Dir::Right => {
-                if offset >= text.len() {
-                    return text.len();
-                }
-                let mut cur = offset;
-                while let Some(c) = text[cur..].chars().next() {
-                    if word_class(c) == WordClass::Space {
-                        cur += c.len_utf8();
-                    } else {
-                        break;
-                    }
-                }
-                if cur >= text.len() {
-                    return text.len();
-                }
-                let Some(c) = text[cur..].chars().next() else {
-                    return text.len();
-                };
-                let target_class = word_class(c);
-                cur += c.len_utf8();
-                while let Some(c) = text[cur..].chars().next() {
-                    if word_class(c) == target_class {
-                        cur += c.len_utf8();
-                    } else {
-                        break;
-                    }
-                }
-                cur
-            }
-        }
+        text_boundary::move_word_offset(text, offset, dir)
     }
 
     // ----------------- navigation -----------------
 
-    /// Move the focus one grapheme left or right (crossing block boundaries).
+    /// Move one grapheme, crossing one block boundary at either edge.
     pub fn move_focus(&mut self, dir: Dir) {
-        let p = self.sel.focus;
-        let Some(idx) = self.doc.index_of(p.block) else {
-            return;
-        };
-        let text = &self.doc.blocks[idx].text;
-        match dir {
-            Dir::Left => {
-                if p.offset > 0 {
-                    self.sel.focus.offset = Self::move_offset(text, p.offset, Dir::Left);
-                } else if idx > 0 {
-                    let prev = &self.doc.blocks[idx - 1];
-                    self.sel.focus = Position::new(prev.id, prev.text.len());
-                }
-            }
-            Dir::Right => {
-                if p.offset < text.len() {
-                    self.sel.focus.offset = Self::move_offset(text, p.offset, Dir::Right);
-                } else if idx + 1 < self.doc.blocks.len() {
-                    let next = &self.doc.blocks[idx + 1];
-                    self.sel.focus = Position::new(next.id, 0);
-                }
-            }
-        }
+        self.move_horizontal(dir, text_boundary::move_offset);
     }
 
-    /// Move the focus one word left or right (crossing block boundaries).
+    /// Move one word, with the same inter-block stops as grapheme motion.
     pub fn move_word(&mut self, dir: Dir) {
+        self.move_horizontal(dir, text_boundary::move_word_offset);
+    }
+
+    fn move_horizontal(&mut self, dir: Dir, step: fn(&str, usize, Dir) -> usize) {
         let p = self.sel.focus;
         let Some(idx) = self.doc.index_of(p.block) else {
             return;
         };
         let text = &self.doc.blocks[idx].text;
-        match dir {
-            Dir::Left => {
-                if p.offset > 0 {
-                    self.sel.focus.offset = Self::move_word_offset(text, p.offset, Dir::Left);
-                } else if idx > 0 {
-                    let prev = &self.doc.blocks[idx - 1];
-                    self.sel.focus = Position::new(prev.id, prev.text.len());
-                }
+        self.sel.focus = match dir {
+            Dir::Left if p.offset == 0 && idx > 0 => {
+                let prev = &self.doc.blocks[idx - 1];
+                Position::new(prev.id, prev.text.len())
             }
-            Dir::Right => {
-                if p.offset < text.len() {
-                    self.sel.focus.offset = Self::move_word_offset(text, p.offset, Dir::Right);
-                } else if idx + 1 < self.doc.blocks.len() {
-                    let next = &self.doc.blocks[idx + 1];
-                    self.sel.focus = Position::new(next.id, 0);
-                }
+            Dir::Right if p.offset == text.len() && idx + 1 < self.doc.len() => {
+                Position::new(self.doc.blocks[idx + 1].id, 0)
             }
-        }
+            _ => Position::new(p.block, step(text, p.offset, dir)),
+        };
     }
 
     /// Move focus to the adjacent block (`up == true` -> previous, else next).
@@ -464,163 +198,144 @@ impl Editor {
 
     // ----------------- mutations -----------------
 
-    /// Delete the active selection range (single-block or multi-block).
-    /// Returns `true` if the document was modified.
+    /// Delete exactly the range used for copying, including its separators.
     pub fn delete_selection(&mut self) -> bool {
-        if self.sel.is_caret() {
-            return false;
-        }
-        let (from, to) = self.sel.ordered(&self.doc);
-        if from.block == to.block {
-            let mut changed = false;
-            if let Some(b) = self.doc.get_mut(from.block) {
-                let a = floor_boundary(&b.text, from.offset);
-                let z = floor_boundary(&b.text, to.offset);
-                if a < z {
-                    b.text.drain(a..z);
-                    changed = true;
-                }
-            }
-            self.sel = Selection::caret(from);
-            if changed {
-                self.doc.bump();
-            }
-            return changed;
-        }
-        // Multi-block: merge text between the two blocks, drop the in-between.
-        let from_idx = self.doc.index_of(from.block);
-        let to_idx = self.doc.index_of(to.block);
-        if let (Some(fi), Some(ti)) = (from_idx, to_idx) {
-            let tail = self.doc.blocks[ti].text[to.offset..].to_string();
-            let head = self.doc.blocks[fi].text[..from.offset].to_string();
-            self.doc.blocks[fi].text = format!("{head}{tail}");
-            let _removed: Vec<Block> = self.doc.blocks.drain(fi + 1..=ti).collect();
-            if self.doc.blocks.is_empty() {
-                let id = self.doc.reserve_id();
-                self.doc.blocks.push(Block::new_paragraph(id));
-            }
-            self.doc.bump();
-            self.sel = Selection::caret(from);
-            return true;
-        }
-        false
+        !self.sel.is_caret() && self.replace_text("")
     }
 
     /// Insert text at the current focus (replacing any active selection).
     pub fn insert_text(&mut self, text: &str) {
-        if text.is_empty() {
-            return;
+        if !text.is_empty() {
+            self.replace_text(text);
         }
-        if !self.sel.is_caret() {
-            self.delete_selection();
-        }
-        let p = self.sel.focus;
-        let Some(b) = self.doc.get_mut(p.block) else {
-            return;
+    }
+
+    fn replace_text(&mut self, text: &str) -> bool {
+        let Some((index, mut caret)) = self.splice_selection(text) else {
+            return false;
         };
-        let at = floor_boundary(&b.text, p.offset);
-        b.text.insert_str(at, text);
-        let new_off = at + text.len();
-        self.sel = Selection::caret(Position::new(p.block, new_off));
+        caret.offset = after_splice(&self.doc.blocks[index].text, caret.offset);
+        self.sel = Selection::caret(caret);
         self.doc.bump();
+        true
     }
 
-    /// Backspace one grapheme (or merge with the previous block at offset 0).
+    /// Return the exact insertion point, even if the two sides temporarily
+    /// form a grapheme. The caller finishes the edit before placing the
+    /// caret and committing the revision.
+    fn splice_selection(&mut self, text: &str) -> Option<(usize, Position)> {
+        let SelectionBounds {
+            first,
+            last,
+            start,
+            end,
+        } = self.sel.bounds(&self.doc)?;
+        if first == last {
+            self.doc.blocks[first]
+                .text
+                .replace_range(start.offset..end.offset, text);
+        } else {
+            let (left, right) = self.doc.blocks.split_at_mut(last);
+            let head = &mut left[first].text;
+            head.truncate(start.offset);
+            head.push_str(text);
+            head.push_str(&right[0].text[end.offset..]);
+            self.doc.blocks.drain(first + 1..=last);
+        }
+        Some((first, Position::new(start.block, start.offset + text.len())))
+    }
+
+    /// Replace the selection with grouped source in a single splice.
+    /// Plain fragments join the surrounding text. Structural fragments need
+    /// their own block boundaries so that markers remain at column zero.
+    pub(crate) fn insert_source_blocks(&mut self, mut parts: Vec<String>, structural: bool) {
+        if parts.is_empty() {
+            return;
+        }
+        let doc = &mut self.doc;
+        let Some(SelectionBounds {
+            first,
+            last: through,
+            start,
+            end,
+        }) = self.sel.bounds(doc)
+        else {
+            return;
+        };
+        let head = &doc.blocks[first].text[..start.offset];
+        let tail = &doc.blocks[through].text[end.offset..];
+        // Keep structured Markdown standalone. Never simulate Enter here: it
+        // continues markers, exits containers and can rewrite the surrounding text.
+        if structural && !head.is_empty() {
+            parts.insert(0, head.to_owned());
+        } else {
+            parts[0].insert_str(0, head);
+        }
+        let last = parts.len() - 1;
+        let offset = parts[last].len();
+        if structural && !tail.is_empty() {
+            parts.push(tail.to_owned());
+        } else {
+            parts[last].push_str(tail);
+        }
+        // Preserve the identity of surviving edges. When splitting one
+        // block the left fragment owns its ID, except for a standalone
+        // insertion before the entire original block.
+        let retain_right =
+            !tail.is_empty() && (first != through || (structural && head.is_empty()));
+        let right = parts.len() - 1;
+        let blocks: Vec<_> = parts
+            .into_iter()
+            .enumerate()
+            .map(|(i, source)| {
+                let id = if retain_right && i == right {
+                    end.block
+                } else if i == 0 && (!retain_right || first != through) {
+                    start.block
+                } else {
+                    doc.reserve_id()
+                };
+                Block::new(id, source)
+            })
+            .collect();
+        let caret = Position::new(blocks[last].id, after_splice(&blocks[last].text, offset));
+        doc.blocks.splice(first..=through, blocks);
+        doc.bump();
+        self.sel = Selection::caret(caret);
+    }
+
+    /// Extend a caret by one movement step, then delete that selection.
+    /// This keeps deletion and Shift+arrow selection on the same boundaries.
+    fn delete_step(&mut self, dir: Dir, step: fn(&str, usize, Dir) -> usize) {
+        if self.sel.is_caret() {
+            self.move_horizontal(dir, step);
+        }
+        self.delete_selection();
+    }
+
     pub fn backspace(&mut self) {
-        if !self.sel.is_caret() {
-            self.delete_selection();
-            return;
-        }
-        let p = self.sel.focus;
-        let Some(idx) = self.doc.index_of(p.block) else {
-            return;
-        };
-        if p.offset > 0 {
-            let b = &mut self.doc.blocks[idx];
-            let prev = Self::move_offset(&b.text, p.offset, Dir::Left);
-            b.text.drain(prev..p.offset);
-            self.sel = Selection::caret(Position::new(p.block, prev));
-            self.doc.bump();
-            return;
-        }
-        // At offset 0: merge with previous block if any.
-        if idx > 0 {
-            let cur_text = self.doc.blocks.remove(idx).text;
-            let prev = &mut self.doc.blocks[idx - 1];
-            let join_off = prev.text.len();
-            prev.text.push_str(&cur_text);
-            let prev_id = prev.id;
-            self.sel = Selection::caret(Position::new(prev_id, join_off));
-            self.doc.bump();
-        }
+        self.delete_step(Dir::Left, text_boundary::move_offset);
     }
 
-    /// Forward-delete one grapheme (or merge with the next block at block end).
     pub fn delete_forward(&mut self) {
-        if !self.sel.is_caret() {
-            self.delete_selection();
-            return;
-        }
-        let p = self.sel.focus;
-        let Some(idx) = self.doc.index_of(p.block) else {
-            return;
-        };
-        let len = self.doc.blocks[idx].text.len();
-        if p.offset < len {
-            let b = &mut self.doc.blocks[idx];
-            let next = Self::move_offset(&b.text, p.offset, Dir::Right);
-            b.text.drain(p.offset..next);
-            self.doc.bump();
-            return;
-        }
-        if idx + 1 < self.doc.blocks.len() {
-            let next_text = self.doc.blocks.remove(idx + 1).text;
-            self.doc.blocks[idx].text.push_str(&next_text);
-            self.doc.bump();
-        }
+        self.delete_step(Dir::Right, text_boundary::move_offset);
     }
 
-    /// Delete one word backward (or merge with previous block at offset 0).
     pub fn backspace_word(&mut self) {
-        if !self.sel.is_caret() {
-            self.delete_selection();
-            return;
-        }
-        let p = self.sel.focus;
-        if p.offset == 0 {
-            self.backspace();
-            return;
-        }
-        let Some(b) = self.doc.get_mut(p.block) else {
-            return;
-        };
-        let prev = Self::move_word_offset(&b.text, p.offset, Dir::Left);
-        if prev < p.offset {
-            b.text.drain(prev..p.offset);
-            self.sel = Selection::caret(Position::new(p.block, prev));
-            self.doc.bump();
-        }
+        self.delete_step(Dir::Left, text_boundary::move_word_offset);
     }
 
-    /// Delete one word forward (or merge with next block at block end).
     pub fn delete_word(&mut self) {
-        if !self.sel.is_caret() {
-            self.delete_selection();
-            return;
-        }
-        let p = self.sel.focus;
-        let Some(b) = self.doc.get_mut(p.block) else {
-            return;
-        };
-        if p.offset >= b.text.len() {
-            self.delete_forward();
-            return;
-        }
-        let next = Self::move_word_offset(&b.text, p.offset, Dir::Right);
-        if next > p.offset {
-            b.text.drain(p.offset..next);
-            self.doc.bump();
-        }
+        self.delete_step(Dir::Right, text_boundary::move_word_offset);
+    }
+
+    /// Commit the second block of a split, including exits from containers.
+    fn insert_after(&mut self, index: usize, source: String, offset: usize) {
+        let id = self.doc.reserve_id();
+        let caret = Position::new(id, after_splice(&source, offset));
+        self.doc.blocks.insert(index + 1, Block::new(id, source));
+        self.sel = Selection::caret(caret);
+        self.doc.bump();
     }
 
     /// Split the current block at the caret (Enter).
@@ -628,41 +343,33 @@ impl Editor {
         self.split_with_continuation(true);
     }
     pub(crate) fn split_with_continuation(&mut self, continue_markers: bool) {
-        if !self.sel.is_caret() {
-            self.delete_selection();
-        }
-        let p = self.sel.focus;
-        let Some(idx) = self.doc.index_of(p.block) else {
+        let Some((idx, p)) = self.splice_selection("") else {
             return;
         };
         let shape = self.doc.blocks[idx].shape();
         let text = self.doc.blocks[idx].text.clone();
 
         if shape.literal {
-            let content_start = shape.content.start;
-            let content_end = shape.content.end;
-            let body = &text[shape.content.clone()];
-            let caret_in_body = p.offset >= content_start && p.offset <= content_end;
-            let caret_line = if caret_in_body {
-                let rel = p.offset - content_start;
-                let line_start = body[..rel].rfind('\n').map_or(0, |i| i + 1);
-                let line_end = body[rel..].find('\n').map_or(body.len(), |i| rel + i);
-                Some((&body[line_start..line_end], line_end + 1 == body.len()))
-            } else {
-                None
-            };
-            let on_final_empty_line = shape.close.is_some()
-                && body.ends_with('\n')
-                && caret_line.is_some_and(|(line, is_last)| line.trim().is_empty() && is_last);
-            if on_final_empty_line {
-                let b = &mut self.doc.blocks[idx];
-                b.text.remove(content_end - 1);
-                let new_id = self.doc.reserve_id();
-                self.doc
-                    .blocks
-                    .insert(idx + 1, Block::new_paragraph(new_id));
-                self.sel = Selection::caret(Position::new(new_id, 0));
-                self.doc.bump();
+            // Pressing Enter on or after the closing fence line cleanly exits
+            // the fenced block into a new paragraph below it instead of
+            // appending a trailing newline that destroys `shape.close`.
+            if let Some(close) = &shape.close {
+                if p.offset >= close.start {
+                    self.insert_after(idx, String::new(), 0);
+                    return;
+                }
+            }
+            // The final physical line can include spaces or tabs. Remove
+            // the whole blank row, including its LF or CRLF, so that none
+            // of its indentation becomes part of the closing fence.
+            let body = shape.body(&text);
+            let last = body.rfind('\n').map_or(0, |i| i + 1);
+            let row_start = shape.content.start + last;
+            if shape.close.is_some() && p.offset >= row_start && body[last..].trim().is_empty() {
+                self.doc.blocks[idx]
+                    .text
+                    .drain(row_start..shape.content.end);
+                self.insert_after(idx, String::new(), 0);
                 return;
             }
             let b = &mut self.doc.blocks[idx];
@@ -672,9 +379,72 @@ impl Editor {
             return;
         }
 
-        // Enter in an empty structured block exits the structure.
-        let content_is_empty = shape.content.is_empty();
-        if content_is_empty && shape.is_structured() {
+        // Inside a GFM table block, Enter adds a clean template row after the
+        // current row, or strips an empty trailing row and exits into a new
+        // paragraph (matching lists and fenced blocks).
+        if shape.kind == BlockKind::Table {
+            if let Some(table) = block::parse_table(&text) {
+                let ncols = table.alignments.len();
+                let template = empty_table_row(ncols);
+                // Check if the caret is on an empty final data row -> exit table.
+                if let Some((last_row, previous)) = table.rows.split_last() {
+                    let row_empty = last_row
+                        .cells
+                        .iter()
+                        .all(|r| text[r.clone()].trim().is_empty());
+                    if row_empty && p.offset >= last_row.line.start {
+                        let trim_from = previous
+                            .last()
+                            .map_or(table.delimiter_line.end, |row| row.line.end);
+                        self.doc.blocks[idx].text.truncate(trim_from);
+                        self.insert_after(idx, String::new(), 0);
+                        return;
+                    }
+                }
+                // The header and delimiter form an indivisible pair.
+                // Starting on either opens the first data row. Keep
+                // imported CRLF pairs intact when appending or exiting.
+                let line_end = table
+                    .rows
+                    .iter()
+                    .rev()
+                    .find(|row| row.line.start <= p.offset)
+                    .map_or(table.delimiter_line.end, |row| row.line.end);
+                let newline = &text[table.header.line.end..table.delimiter_line.start];
+                let insert = format!("{newline}{template}");
+                self.doc.blocks[idx].text.insert_str(line_end, &insert);
+                let first_cell = line_end + newline.len() + 2;
+                self.sel = Selection::caret(Position::new(p.block, first_cell));
+                self.doc.bump();
+                return;
+            }
+        }
+
+        // Typing a GFM table line-by-line: pressing Enter on a valid delimiter
+        // row (`| --- | --- |`) right beneath a matching pipe header row merges
+        // both into one `BlockKind::Table` block and opens the first data row.
+        if continue_markers
+            && idx > 0
+            && p.offset == text.len()
+            && block::is_table_delimiter_row(&text).is_some()
+        {
+            let prev_text = self.doc.blocks[idx - 1].text.clone();
+            let candidate = format!("{prev_text}\n{text}");
+            if let Some(table) = block::parse_table(&candidate) {
+                let template = empty_table_row(table.alignments.len());
+                let prev_id = self.doc.blocks[idx - 1].id;
+                let caret_off = candidate.len() + 3; // after `\n| `
+                self.doc.blocks[idx - 1].text = format!("{candidate}\n{template}");
+                self.doc.blocks.remove(idx);
+                self.sel = Selection::caret(Position::new(prev_id, caret_off));
+                self.doc.bump();
+                return;
+            }
+        }
+
+        // Enter exits an empty text item. A divider has no body by
+        // design, so its entire marker must survive an ordinary split.
+        if shape.kind.is_text_bearing() && shape.content.is_empty() && shape.is_structured() {
             let b = &mut self.doc.blocks[idx];
             if shape.indent > 0 {
                 let removed = shed_indent(b, 1);
@@ -689,7 +459,7 @@ impl Editor {
         }
 
         // Standard split at caret offset.
-        let cut = floor_boundary(&text, p.offset);
+        let cut = p.offset;
         let tail_str = text[cut..].to_string();
         self.doc.blocks[idx].text.truncate(cut);
 
@@ -699,14 +469,7 @@ impl Editor {
         } else {
             String::new()
         };
-        let caret_off = prefix.len();
-        let new_text = format!("{prefix}{tail_str}");
-        let new_id = self.doc.reserve_id();
-        self.doc
-            .blocks
-            .insert(idx + 1, Block::new(new_id, new_text));
-        self.sel = Selection::caret(Position::new(new_id, caret_off));
-        self.doc.bump();
+        self.insert_after(idx, format!("{prefix}{tail_str}"), prefix.len());
     }
 
     /// Change the focused block's kind by rewriting its marker prefix.
@@ -721,7 +484,7 @@ impl Editor {
             return;
         }
         let indent_str = b.text[shape.indent_range.clone()].to_string();
-        let content = b.text[shape.content.clone()].to_string();
+        let content = shape.body(&b.text).to_owned();
         let old_content_start = shape.content.start;
 
         let (new_text, new_content_start) = match kind {
@@ -764,6 +527,10 @@ impl Editor {
                 (format!("{pref}{content}\n$$"), cs)
             }
             BlockKind::Divider => ("---".to_string(), 3),
+            BlockKind::Table => (
+                format!("| {} |  |\n| --- | --- |\n|  |  |", content.trim()),
+                2,
+            ),
         };
 
         let rel = p.offset.saturating_sub(old_content_start);
@@ -788,25 +555,39 @@ impl Editor {
             }
         } else {
             b.text.insert_str(0, "  ");
-            self.sel.focus.offset = p.offset + 2;
+            self.sel.focus.offset = after_splice(&b.text, p.offset + 2);
             self.sel.anchor = self.sel.focus;
             self.doc.bump();
         }
     }
 
-    /// Toggle an inline delimiter pair around the active selection (or insert
-    /// an empty pair at the caret).
-    pub fn toggle_mark(&mut self, kind: SpanKind) {
-        let (open, close) = match kind {
-            SpanKind::Bold => ("**", "**"),
-            SpanKind::Italic => ("*", "*"),
-            SpanKind::Strike => ("~~", "~~"),
-            SpanKind::Code => ("`", "`"),
-            SpanKind::Link => ("[", "](url)"),
-            SpanKind::Image => ("![", "](url)"),
-            SpanKind::Math => ("$", "$"),
+    /// Toggle a task block's checkbox state (`- [ ] ` ↔ `- [x] `) directly in
+    /// its Markdown source while preserving indentation, quote prefixes and the
+    /// current selection.
+    pub fn toggle_task(&mut self, block: BlockId) -> bool {
+        let Some(b) = self.doc.get_mut(block) else {
+            return false;
         };
+        let shape = b.shape();
+        let BlockKind::Task { done } = shape.kind else {
+            return false;
+        };
+        // `inner_marker` is `- [ ] ` / `* [x] ` / `+ [X] `; the check byte sits
+        // at `inner_marker.start + 3`.
+        let check_pos = shape.inner_marker.start + 3;
+        if b.text.as_bytes().get(check_pos).is_none() {
+            return false;
+        }
+        let replacement = if done { " " } else { "x" };
+        b.text.replace_range(check_pos..check_pos + 1, replacement);
+        self.doc.bump();
+        true
+    }
 
+    /// Toggle an inline delimiter pair around the active selection (or unwrap
+    /// an enclosing span of the same kind when the caret or selection already
+    /// sits inside or exactly covers one).
+    pub fn toggle_mark(&mut self, kind: SpanKind) {
         let (from, to) = self.sel.ordered(&self.doc);
         if from.block != to.block {
             return;
@@ -817,53 +598,81 @@ impl Editor {
         let a = floor_boundary(&b.text, from.offset);
         let z = floor_boundary(&b.text, to.offset);
 
-        // If already wrapped immediately outside [a, z), unwrap.
-        if a >= open.len()
-            && z + close.len() <= b.text.len()
-            && &b.text[a - open.len()..a] == open
-            && &b.text[z..z + close.len()] == close
-        {
-            b.text.drain(z..z + close.len());
-            b.text.drain(a - open.len()..a);
-            self.sel = Selection {
-                anchor: Position::new(from.block, a - open.len()),
-                focus: Position::new(from.block, z - open.len()),
-            };
-            self.doc.bump();
-            return;
-        }
-
-        // Otherwise wrap [a, z).
-        b.text.insert_str(z, close);
-        b.text.insert_str(a, open);
-        self.sel = Selection {
-            anchor: Position::new(from.block, a + open.len()),
-            focus: Position::new(from.block, z + open.len()),
+        let enclosing = b
+            .spans()
+            .into_iter()
+            .rev()
+            .find(|s| s.kind == kind && s.start <= a && z <= s.end);
+        let (lo, hi) = if let Some(sp) = enclosing {
+            // A selection can include either delimiter. Map those positions
+            // to the nearest retained edge of the inner text.
+            let map = |pos: usize| pos.clamp(sp.inner.start, sp.inner.end) - sp.open().len();
+            span::unwrap(&mut b.text, &sp);
+            (map(a), map(z))
+        } else {
+            let (open, close) = span::delimiters(kind, Some("url"));
+            // Empty delimiter pairs have no parsed span. Only a and z are
+            // known UTF-8 boundaries until both ASCII delimiters match.
+            if b.text[..a].ends_with(&open) && b.text[z..].starts_with(&close) {
+                b.text.drain(z..z + close.len());
+                b.text.drain(a - open.len()..a);
+                (a - open.len(), z - open.len())
+            } else {
+                b.text.insert_str(z, &close);
+                b.text.insert_str(a, &open);
+                (a + open.len(), z + open.len())
+            }
+        };
+        let (anchor, focus) = if self.sel.anchor.offset > self.sel.focus.offset {
+            (hi, lo)
+        } else {
+            (lo, hi)
         };
         self.doc.bump();
+        self.set_selection(Selection {
+            anchor: Position::new(from.block, anchor),
+            focus: Position::new(from.block, focus),
+        });
     }
 }
 
+/// Build an empty GFM table row with `ncols` cells (`|  |  |`).
+fn empty_table_row(ncols: usize) -> String {
+    let mut s = String::from("|");
+    for _ in 0..ncols.max(1) {
+        s.push_str("  |");
+    }
+    s
+}
+
 /// Marker prefix carried onto the new block when splitting a list or quote.
-fn continuation_prefix(text: &str, shape: &crate::block::BlockShape) -> String {
+fn continuation_prefix(text: &str, shape: &BlockShape) -> String {
     let indent = &text[shape.indent_range.clone()];
+    let quote_prefix = if shape.quote_depth > 0 {
+        &text[shape.marker.start..shape.inner_marker.start]
+    } else {
+        ""
+    };
     match shape.kind {
         BlockKind::Bullet => {
-            let m = &text[shape.marker.clone()];
-            format!("{indent}{m}")
+            let m = &text[shape.inner_marker.clone()];
+            format!("{indent}{quote_prefix}{m}")
         }
-        BlockKind::Task { .. } => format!("{indent}- [ ] "),
+        BlockKind::Task { .. } => format!("{indent}{quote_prefix}- [ ] "),
         BlockKind::Ordered => {
             if let Some(num) = shape.ordered_numeral(text) {
                 let digits_len = num.bytes().take_while(|b| b.is_ascii_digit()).count();
                 let punct = &num[digits_len..];
                 let n: u64 = num[..digits_len].parse().unwrap_or(1);
-                format!("{indent}{}{punct} ", n.saturating_add(1))
+                format!("{indent}{quote_prefix}{}{punct} ", n.saturating_add(1))
             } else {
-                format!("{indent}1. ")
+                format!("{indent}{quote_prefix}1. ")
             }
         }
-        BlockKind::Quote => format!("{indent}> "),
+        BlockKind::Quote => {
+            let m = &text[shape.marker.clone()];
+            format!("{indent}{m}")
+        }
         _ => String::new(),
     }
 }

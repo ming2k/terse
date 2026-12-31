@@ -1,5 +1,5 @@
 #!/bin/sh
-# Report or assert the Optics link mode of a built Terse binary.
+# Report or assert the Optics and Portico link mode of a built Terse binary.
 #
 # Upstream `optics-build` supports both modes and picks per build:
 #
@@ -92,7 +92,7 @@ for tool in readelf nm; do
     fi
 done
 
-dynamic_needed=$(readelf -d --wide "$binary" | grep -o 'liboptics_[a-z_]*\.so[^]]*' || true)
+dynamic_needed=$(readelf -d --wide "$binary" | grep -Eo 'lib(optics|portico)_[a-z_]*\.so[^]]*' || true)
 
 # A static link has nothing to find at run time. Any runpath is suspect, and the
 # ones that matter are those that would let a shared Optics module satisfy the
@@ -102,10 +102,10 @@ optics_rpath=
 while IFS= read -r dir; do
     [ -n "$dir" ] || continue
     case "$dir" in
-        *optics*) optics_rpath="$optics_rpath$dir
+        *optics*|*portico*) optics_rpath="$optics_rpath$dir
 " ;;
         *)
-            if [ -d "$dir" ] && [ -n "$(find "$dir" -maxdepth 1 -name 'liboptics_*.so*' -print -quit 2>/dev/null)" ]; then
+            if [ -d "$dir" ] && [ -n "$(find "$dir" -maxdepth 1 \( -name 'liboptics_*.so*' -o -name 'libportico_*.so*' \) -print -quit 2>/dev/null)" ]; then
                 optics_rpath="$optics_rpath$dir
 "
             fi
@@ -121,17 +121,25 @@ optics_rpath=$(printf '%s' "$optics_rpath" | sed '/^$/d')
 
 embedded=
 if readelf -S "$binary" | grep -q '\.symtab'; then
-    if nm "$binary" 2>/dev/null | grep -q 'optics_app_run$'; then
+    if nm --defined-only "$binary" 2>/dev/null | grep -q ' portico_app_run$' &&
+       nm --defined-only "$binary" 2>/dev/null | grep -q ' optics_gfx_device_create$'; then
         embedded=yes
     fi
 else
-    if strings -a "$binary" 2>/dev/null | grep -q 'optics_'; then
+    if strings -a "$binary" 2>/dev/null | grep -q 'optics_' &&
+       strings -a "$binary" 2>/dev/null | grep -q 'portico_'; then
         embedded=stripped
     fi
 fi
 
 if [ -n "$dynamic_needed" ]; then
     mode=dynamic
+    for project in optics portico; do
+        if ! printf '%s\n' "$dynamic_needed" | grep -q "lib${project}_"; then
+            printf 'FAIL: %s lacks a dynamic dependency on %s\n' "$binary" "$project" >&2
+            exit 1
+        fi
+    done
 elif [ "$embedded" = yes ]; then
     mode=static
 elif [ "$embedded" = stripped ]; then
@@ -153,7 +161,7 @@ case "$mode" in
                 "then build with OPTICS_STATIC=1 (or the static Cargo feature)."
             exit 1
         fi
-        printf 'ok: %s links Optics dynamically: %s\n' \
+        printf 'ok: %s links Optics and Portico dynamically: %s\n' \
             "$binary" "$(printf '%s' "$dynamic_needed" | tr '\n' ' ')"
         ;;
     static)
@@ -163,20 +171,20 @@ case "$mode" in
             exit 1
         fi
         if [ -n "$optics_rpath" ]; then
-            report "FAIL: $binary carries an Optics build-tree runpath:" \
+            report "FAIL: $binary carries a graphics build-tree runpath:" \
                 "$(printf '%s\n' "$optics_rpath" | sed 's/^/  /')"
             exit 1
         fi
-        printf 'ok: %s embeds the Optics native stack (no liboptics_*.so, no Optics runpath)\n' \
+        printf 'ok: %s embeds Optics and Portico without a graphics runpath\n' \
             "$binary"
         ;;
     static-unverified)
         if [ "$expected" = dynamic ]; then
-            report "FAIL: $binary has no liboptics_*.so dependency but --expect dynamic was requested"
+            report "FAIL: $binary has no graphics library dependency but --expect dynamic was requested"
             exit 1
         fi
         if [ -n "$optics_rpath" ]; then
-            report "FAIL: $binary carries an Optics build-tree runpath:" \
+            report "FAIL: $binary carries a graphics build-tree runpath:" \
                 "$(printf '%s\n' "$optics_rpath" | sed 's/^/  /')"
             exit 1
         fi
@@ -184,15 +192,15 @@ case "$mode" in
             report "FAIL: $binary is stripped, so the embedded Optics symbols cannot be" \
                 "confirmed. Run this gate before \`strip\`, or pass" \
                 "--allow-unverified-stripped to accept the weaker evidence" \
-                "(no liboptics_*.so, no Optics runpath, optics_* references present)."
+                "(no shared graphics libraries or graphics runpath, optics_* references present)."
             exit 1
         fi
-        printf 'ok: %s has no liboptics_*.so dependency and no Optics runpath; the\n' "$binary"
+        printf 'ok: %s has no graphics library dependency and no Optics runpath; the\n' "$binary"
         printf '    embedded-symbol probe is unavailable because the binary is stripped\n'
         ;;
     unknown)
-        report "FAIL: $binary neither depends on liboptics_*.so nor contains optics_* code;"
-        report "the Optics stack was not linked at all."
+        report "FAIL: $binary lacks evidence for both graphics frameworks."
+        report "Check the Portico and Optics link settings."
         exit 1
         ;;
 esac

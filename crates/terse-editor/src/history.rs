@@ -1,53 +1,67 @@
-//! Undo/redo history (plan §11.3, §18.3).
+//! Bounded undo and redo over document and selection snapshots.
 //!
-//! Strategy: store committed [`Transaction`]s on a stack. Consecutive commands
-//! that [`Command::coalesces_with`] the previous one merge into a single undo
-//! entry, so "type a sentence" is one Ctrl+Z, not one per character. An IME
-//! commit is its own entry (plan §10.8: "撤销一次应撤销一次提交").
-//!
-//! The history is bounded two ways: at most `CAP` entries, and at most
-//! `CAP_BYTES` approximate retained bytes (each entry holds two full doc
-//! clones, so entry count alone says little about memory). Oldest entries are
-//! evicted first. Documents are small enough that cloning for undo is cheap;
-//! if a very large document ever makes this expensive, the snapshot can be
-//! swapped for an inverse-delta encoding without changing the public API.
-//!
-//! Restoring a snapshot never rolls [`Doc`]'s `revision`
-//! backward: undo/redo stamp the returned doc with a fresh revision above
-//! everything seen so far. The last acknowledged version and the block-id
-//! allocator also survive every jump through the history.
+//! Consecutive typing, backspace or deletion can form one history entry.
+//! Selection replacement, IME commits and explicit breaks end the run.
+//! Both stacks count toward the byte budget. Always keep the newest entry
+//! so a single large paste can still be undone.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use crate::Revision;
 use crate::editor::Selection;
 use crate::model::{BlockId, Doc};
-use crate::tx::{Command, Transaction};
+use crate::tx::{EditRun, Transaction, restore_snapshot};
 
 /// Maximum undo entries retained.
 const CAP: usize = 500;
 /// Approximate memory budget for retained snapshots; the oldest undo entries
 /// are evicted once the estimate exceeds this.
 const CAP_BYTES: usize = 32 * 1024 * 1024;
-/// Rough per-block overhead (id/kind/marks/String header) in the estimate.
+/// Rough per-block overhead for identity, text metadata and allocation.
 const BLOCK_OVERHEAD: usize = 96;
 /// Two inserts coalesce only if they arrive within this window — keeps a
 /// deliberate pause from being glued to the next keystroke.
 const COALESCE_WINDOW: Duration = Duration::from_millis(750);
 
-/// Rough retained-bytes estimate for one doc snapshot.
-fn doc_estimate(d: &Doc) -> usize {
-    d.blocks.iter().map(|b| b.text.len() + BLOCK_OVERHEAD).sum()
+#[derive(Debug)]
+struct Snapshot {
+    doc: Doc,
+    selection: Selection,
+    bytes: usize,
 }
 
-fn entry_estimate(tx: &Transaction) -> usize {
-    doc_estimate(&tx.before_doc) + doc_estimate(&tx.after_doc)
+impl Snapshot {
+    fn new(doc: Doc, selection: Selection) -> Self {
+        let bytes = doc
+            .blocks
+            .iter()
+            .map(|b| b.text.capacity() + BLOCK_OVERHEAD)
+            .sum();
+        Self {
+            doc,
+            selection,
+            bytes,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Entry {
+    before: Snapshot,
+    after: Snapshot,
+}
+
+impl Entry {
+    fn bytes(&self) -> usize {
+        self.before.bytes + self.after.bytes
+    }
 }
 
 /// Undo/redo stacks plus a coalescing timer.
 #[derive(Debug)]
 pub struct History {
-    undo: Vec<Entry>,
+    undo: VecDeque<Entry>,
     redo: Vec<Entry>,
     /// Estimated bytes retained across both stacks.
     retained_bytes: usize,
@@ -56,27 +70,19 @@ pub struct History {
     high_water: Revision,
     base_version: u64,
     next_block_id: BlockId,
-    last_command: Option<Command>,
-    last_at: Option<Instant>,
-}
-
-#[derive(Debug, Clone)]
-struct Entry {
-    tx: Transaction,
-    bytes: usize,
+    last_run: Option<(EditRun, Instant)>,
 }
 
 impl History {
     pub fn new() -> Self {
         Self {
-            undo: Vec::new(),
+            undo: VecDeque::new(),
             redo: Vec::new(),
             retained_bytes: 0,
             high_water: 0,
             base_version: 0,
             next_block_id: BlockId::FIRST,
-            last_command: None,
-            last_at: None,
+            last_run: None,
         }
     }
 
@@ -97,123 +103,96 @@ impl History {
         self.base_version = self.base_version.max(version);
     }
 
-    /// Record a freshly-applied transaction. Coalesces with the top of the
-    /// undo stack when `cmd.coalesces_with(prev)` is true and the time window
-    /// has not elapsed.
+    /// Add an applied edit, or extend an uninterrupted sequence of keystrokes.
     pub fn push(&mut self, tx: Transaction) {
-        // A new editor or a reload must not inherit another buffer's undo
-        // snapshots, acknowledged version or block allocator. The redo stack
-        // is the only remaining record of the origin after undoing all edits.
+        // After undoing all edits, only redo identifies the previous session.
         if self
             .undo
-            .last()
+            .back()
             .or_else(|| self.redo.last())
             .is_some_and(|entry| {
-                !entry.tx.after_doc.same_origin(&tx.before_doc)
+                !entry.after.doc.same_origin(&tx.before_doc)
                     || tx.before_doc.revision != self.high_water
             })
         {
             self.clear();
         }
-        let now = Instant::now();
-        let command = tx.command.clone();
-        let after_sel = tx.after_sel;
-        self.high_water = self
-            .high_water
-            .max(tx.before_doc.revision)
-            .max(tx.after_doc.revision);
+
+        // Account for the abandoned branch before testing the budget. Otherwise
+        // its snapshots can evict still-reachable undo steps.
+        for entry in self.redo.drain(..) {
+            self.retained_bytes -= entry.bytes();
+        }
+        self.high_water = tx.before_doc.revision.max(tx.after_doc.revision);
         self.mark_persisted(tx.after_doc.base_version);
         self.next_block_id = self
             .next_block_id
             .max(tx.before_doc.next_block_id())
             .max(tx.after_doc.next_block_id());
-        // A time window alone would merge a selection replacement or a
-        // click elsewhere into the preceding typing run, losing its undo caret.
-        let adjacent = self
-            .last_at
-            .is_some_and(|last| now.duration_since(last) <= COALESCE_WINDOW)
-            && self
-                .last_command
-                .as_ref()
-                .is_some_and(|prev| command.coalesces_with(prev))
-            && tx.before_sel.is_caret();
-        if let Some(top) = self.undo.last_mut().filter(|top| {
+
+        let now = Instant::now();
+        let run = tx.command.edit_run();
+        let adjacent = self.last_run.is_some_and(|(kind, time)| {
+            Some(kind) == run && now.duration_since(time) <= COALESCE_WINDOW
+        });
+        self.last_run = run.map(|kind| (kind, now));
+        let after = Snapshot::new(tx.after_doc, tx.after_sel);
+        if let Some(top) = self.undo.back_mut().filter(|top| {
             adjacent
-                && top.tx.before_sel.is_caret()
-                && top.tx.after_sel == tx.before_sel
-                && top.tx.after_doc.revision == tx.before_doc.revision
+                && tx.before_sel.is_caret()
+                && top.before.selection.is_caret()
+                && top.after.selection == tx.before_sel
+                && top.after.doc.revision == tx.before_doc.revision
         }) {
-            let old_after = doc_estimate(&top.tx.after_doc);
-            let new_after = doc_estimate(&tx.after_doc);
-            top.tx.after_doc = tx.after_doc;
-            top.tx.after_sel = after_sel;
-            top.bytes = top.bytes - old_after + new_after;
-            self.retained_bytes = self.retained_bytes - old_after + new_after;
+            self.retained_bytes = self.retained_bytes - top.after.bytes + after.bytes;
+            top.after = after;
         } else {
-            let bytes = entry_estimate(&tx);
-            self.undo.push(Entry { tx, bytes });
-            self.retained_bytes += bytes;
+            let before = Snapshot::new(tx.before_doc, tx.before_sel);
+            self.retained_bytes += before.bytes + after.bytes;
+            self.undo.push_back(Entry { before, after });
         }
-        // Evict the oldest entries beyond either cap (count or retained
-        // bytes), always keeping the newest entry.
         while self.undo.len() > CAP || (self.retained_bytes > CAP_BYTES && self.undo.len() > 1) {
-            let front = self.undo.remove(0);
-            self.retained_bytes = self.retained_bytes.saturating_sub(front.bytes);
+            let oldest = self.undo.pop_front().unwrap();
+            self.retained_bytes -= oldest.bytes();
         }
-        // Any new edit clears the redo stack (standard semantics).
-        for entry in self.redo.drain(..) {
-            self.retained_bytes = self.retained_bytes.saturating_sub(entry.bytes);
-        }
-        self.last_command = Some(command);
-        self.last_at = Some(now);
     }
 
-    /// Undo the top entry. Returns the `(doc, sel)` to restore, or `None` if
-    /// the undo stack is empty.
+    /// Undo the top entry and return the document and selection to display.
     pub fn undo(&mut self) -> Option<(Doc, Selection)> {
-        let entry = self.undo.pop()?;
-        self.last_command = None; // a pause always breaks coalescing
-        self.redo.push(entry.clone());
-        let doc = self.restored(entry.tx.before_doc.clone());
-        Some((doc, entry.tx.before_sel))
+        let entry = self.undo.pop_back()?;
+        let state = self.restored(&entry.before);
+        self.redo.push(entry);
+        Some(state)
     }
 
-    /// Redo the top redo entry. Returns the `(doc, sel)` to restore.
+    /// Redo the most recently undone entry.
     pub fn redo(&mut self) -> Option<(Doc, Selection)> {
         let entry = self.redo.pop()?;
-        self.undo.push(entry.clone());
-        let doc = self.restored(entry.tx.after_doc.clone());
-        Some((doc, entry.tx.after_sel))
+        let state = self.restored(&entry.after);
+        self.undo.push_back(entry);
+        Some(state)
     }
 
-    /// Stamp a restored snapshot with a fresh, still-monotonic revision: the
-    /// snapshot's stored revision would roll `Doc.revision` backward and
-    /// break revision-keyed staleness detection (see lib.rs).
-    fn restored(&mut self, mut doc: Doc) -> Doc {
-        let rev = self.high_water.max(doc.revision).saturating_add(1);
-        doc.revision = rev;
-        doc.mark_persisted(self.base_version);
-        doc.retain_block_ids(self.next_block_id);
-        self.high_water = rev;
-        doc
+    fn restored(&mut self, snapshot: &Snapshot) -> (Doc, Selection) {
+        self.break_coalesce();
+        let doc = restore_snapshot(
+            &snapshot.doc,
+            self.high_water,
+            self.base_version,
+            self.next_block_id,
+        );
+        self.high_water = doc.revision;
+        (doc, snapshot.selection)
     }
 
-    /// Mark a hard boundary so the next edit starts a fresh undo entry even
-    /// if it would otherwise coalesce (e.g. after a focus change or IME commit).
+    /// Start a new undo step after a focus change or an IME commit.
     pub fn break_coalesce(&mut self) {
-        self.last_command = None;
+        self.last_run = None;
     }
 
     /// Reset history (e.g. when switching documents).
     pub fn clear(&mut self) {
-        self.undo.clear();
-        self.redo.clear();
-        self.retained_bytes = 0;
-        self.high_water = 0;
-        self.base_version = 0;
-        self.next_block_id = BlockId::FIRST;
-        self.last_command = None;
-        self.last_at = None;
+        *self = Self::new();
     }
 }
 
@@ -310,6 +289,31 @@ mod tests {
         assert!(h.can_redo());
         h.push(Transaction::apply(&mut e, Command::InsertText { text: "b".into() }).unwrap());
         assert!(!h.can_redo());
+    }
+
+    #[test]
+    fn abandoned_redo_branch_cannot_evict_reachable_undo_steps() {
+        // Two entries fit (four snapshots). Including a discarded third
+        // entry would exceed the budget and evict the original edit.
+        let mut e = ed();
+        let mut h = History::new();
+        let size = CAP_BYTES / 5;
+        e.doc_mut().blocks[0].text = "x".repeat(size);
+        for text in ["a", "b"] {
+            h.push(Transaction::apply(&mut e, Command::Paste { text: text.into() }).unwrap());
+        }
+        let (doc, sel) = h.undo().unwrap();
+        *e.doc_mut() = doc;
+        e.set_selection(sel);
+        h.push(Transaction::apply(&mut e, Command::Paste { text: "c".into() }).unwrap());
+        assert!(!h.can_redo());
+        assert_eq!(
+            h.retained_bytes,
+            h.undo.iter().map(Entry::bytes).sum::<usize>()
+        );
+        assert_eq!(h.undo().unwrap().0.total_bytes(), size + 1);
+        assert_eq!(h.undo().unwrap().0.total_bytes(), size);
+        assert!(!h.can_undo());
     }
 
     #[test]

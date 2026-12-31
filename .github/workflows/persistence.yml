@@ -83,8 +83,17 @@ jobs:
       - name: Exercise the desktop lifecycle and recovery from a detached backup
         run: |
           export LD_LIBRARY_PATH="$RUNNER_TEMP/slang/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-          cargo doc --locked --no-deps -p terse-editor -p terse-store
+          ./scripts/with-optics.sh cargo doc --locked --no-deps --workspace
           ./scripts/with-optics.sh python3 -B scripts/check_persistence.py --full --base "$BASE"
           ./scripts/with-optics.sh cargo clippy --workspace --all-targets --locked -- -D warnings
           ./scripts/with-optics.sh cargo build --locked --release --bin terse
           scripts/check-optics-link.sh --expect static target/release/terse
+      - name: Check the release executable outside the native build environment
+        run: |
+          scratch=$(mktemp -d)
+          export HOME="$scratch" XDG_DATA_HOME="$scratch" XDG_CONFIG_HOME="$scratch"
+          target/release/terse --create "$scratch/source.sqlite"
+          target/release/terse --backup "$scratch/source.sqlite" "$scratch/snapshot.sqlite"
+          target/release/terse --restore "$scratch/snapshot.sqlite" "$scratch/restored.sqlite"
+          target/release/terse --reindex-copy "$scratch/restored.sqlite" "$scratch/reindexed.sqlite"
+          target/release/terse --verify-strict "$scratch/reindexed.sqlite"

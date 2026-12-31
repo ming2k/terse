@@ -5,7 +5,9 @@
 Terse uses the platform application data folder for `workspace.sqlite`.
 On Linux the usual path is `~/.local/share/terse/workspace.sqlite`. Use a
 local filesystem that supports SQLite locking and durable writes. Give each
-workspace a separate filename.
+workspace a separate filename. If a relative path starts with a dash,
+prefix it with `./`, for example `terse --verify ./-notes.sqlite`.
+A bare option in place of a path exits with status 2.
 
 ```bash
 mkdir -p "$HOME/Research"
@@ -52,11 +54,27 @@ Choose Light (default), Dark or System. **Ctrl+L** toggles light and dark.
 
 ## 3. Editor appearance and behavior
 
-The default body size is 17 logical pixels with 1.7 line height. Choose Sans,
-Serif or Mono and adjust the size from 12 to 28 pixels. The status bar and
-**Ctrl+=** or **Ctrl+-** also adjust the size. The Markdown section controls
-heading scale, quote bars, code and math shading, and list and quote continuation.
-The Application section controls startup layout, word counts and caret blinking.
+Open **Settings → Appearance** to choose a theme, font, size and line
+height. The default is 16 logical pixels with 1.5 line height. Terse keeps
+saved sizes and line heights, including an explicit 17 px. Use **Ctrl+=**
+or **Ctrl+-** to adjust the font between 12 and 28 pixels. Turn on
+**Full-width editor** for long lines or wide tables.
+
+Under **Markdown**, adjust heading scale, quote bars, code and math shading,
+and list and quote continuation. Write `# ` before a title to style it as a
+heading. An ordinary first line remains body text. Under **Application**,
+choose whether to start with the sidebar open, show counts and blink the caret.
+
+Code uses the system monospace font. At the default body size, fenced code
+uses 14 logical pixels and 1.5 line height. Leave the opening fence unlabeled
+or use `text` or `log` for plain terminal output. For syntax colours, add
+`rust`, `python` or `bash` immediately after the opening backticks. Unknown
+labels stay plain.
+
+To copy a block without the fences, hover over it and click **Copy code**
+in the upper right. If the header is off screen or crowded, place the caret
+inside the block and choose **Copy code** from **Ctrl+K**. The copy preserves
+indentation and intentional blank lines. Visual wrapping adds no characters.
 
 Changes are saved to the current workspace. See the [settings reference](../reference/settings.md).
 
@@ -93,6 +111,26 @@ blocked. Compare notes, search results and images before selecting the
 restored copy as your working file. Changes in different copies do not
 synchronize.
 
+### Recover when verification asks you to rebuild search
+
+An earlier version can have a different title for the same Markdown source.
+If verification reports “rebuild search before publishing a snapshot”,
+preserve the input and choose a new filename outside the backup directory.
+The source can be either the current v7 workspace or a reserved v7 snapshot.
+
+```bash
+terse --reindex-copy /mnt/backup/papers-01.sqlite "$HOME/Research/reindexed.sqlite"
+terse --verify-strict "$HOME/Research/reindexed.sqlite"
+terse --db "$HOME/Research/reindexed.sqlite"
+```
+
+Check each command's exit status before continuing. The first command
+rebuilds note titles and search indexes on a temporary copy and verifies it
+before publishing. It never overwrites an existing file. It cannot repair
+damaged notes or recover missing attachments. Strict verification also
+reports unresolved references. Compare notes, search results, trash and
+images before using the copy. Retain the original until you are satisfied.
+
 ### Automatic local snapshots
 
 The app checks existing workspaces in the background on launch. For a newly
@@ -119,7 +157,9 @@ Choose a fresh Markdown filename. Export can replace an existing ordinary
 `.md` or `.markdown` file. It refuses to replace SQLite databases, journals,
 managed snapshots and existing recovery drafts. Generated assets can reuse
 an existing file only when its bytes match. Keep the exported Markdown and
-the adjacent `<stem>_assets` directory together.
+the adjacent assets directory together. Terse replaces spaces and characters
+that could change the meaning of a Markdown link with underscores. For
+example, `My Notes.md` uses `My_Notes_assets/`.
 
 ## 5. Recover unsaved text
 

@@ -213,9 +213,14 @@ impl Store {
         documents::trash(&self.conn, id)
     }
 
-    /// Save the open draft, move it to trash and load an active replacement
-    /// in a single transaction. Keep the current editor on any error.
-    pub fn trash_open_document(&self, doc: &terse_editor::Doc) -> Result<terse_editor::Doc> {
+    /// Save the open draft, move it to trash and load the next active note if
+    /// one exists, all in a single transaction. Returns `Ok(None)` when the
+    /// trashed note was the last active note. Keeps the current editor on any
+    /// error.
+    pub fn trash_open_document(
+        &self,
+        doc: &terse_editor::Doc,
+    ) -> Result<Option<terse_editor::Doc>> {
         documents::trash_open(&self.conn, doc, self.session_id)
     }
 
@@ -228,6 +233,13 @@ impl Store {
     /// trashed first; this API never bypasses that two-step safety.
     pub fn delete_document_forever(&self, id: DocId) -> Result<()> {
         documents::delete_forever(&self.conn, id)
+    }
+
+    /// Irreversible delete of every *trashed* note in a single transaction.
+    /// Returns the number of permanently deleted notes. Active notes remain
+    /// untouched.
+    pub fn empty_trash(&self) -> Result<usize> {
+        documents::empty_trash(&self.conn)
     }
 
     // -----------------------------------------------------------------
@@ -569,6 +581,53 @@ mod tests {
             Some("future-mode")
         );
         assert_eq!(s.load_settings().unwrap().font_size, 22.0);
+    }
+
+    #[test]
+    fn font_size_fallback_does_not_overwrite_saved_choices() {
+        let s = Store::open_memory().unwrap();
+        for (stored, effective) in [
+            (None, 16.),
+            (Some("17.0"), 17.),
+            (Some("NaN"), 16.),
+            (Some("future"), 16.),
+        ] {
+            if let Some(raw) = stored {
+                s.set_setting("settings.font_size", raw).unwrap();
+            }
+            let mut prefs = s.load_settings().unwrap();
+            assert_eq!(prefs.font_size, effective);
+            prefs.wide_page = !prefs.wide_page;
+            s.save_settings(&prefs).unwrap();
+            assert_eq!(
+                s.get_setting("settings.font_size").unwrap().as_deref(),
+                stored
+            );
+        }
+    }
+
+    #[test]
+    fn line_height_defaults_preserve_explicit_workspace_choices() {
+        let s = Store::open_memory().unwrap();
+        assert_eq!(s.load_settings().unwrap().line_height, 1.5);
+        for height in [1.7, 1.5, 1.4, 2.0] {
+            let prefs = Settings {
+                line_height: height,
+                ..Settings::default()
+            };
+            s.save_settings(&prefs).unwrap();
+            assert_eq!(s.load_settings().unwrap(), prefs);
+        }
+        s.set_setting("settings.line_height", "1.9").unwrap();
+        let mut prefs = s.load_settings().unwrap();
+        assert_eq!(prefs.line_height, 1.5);
+        prefs.wide_page = true;
+        s.save_settings(&prefs).unwrap();
+        assert!(
+            s.all_settings()
+                .unwrap()
+                .contains(&("settings.line_height".into(), "1.9".into()))
+        );
     }
 
     #[test]

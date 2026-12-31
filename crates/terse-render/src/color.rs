@@ -1,5 +1,5 @@
-//! Straight (non-premultiplied) 8-bit RGBA with conversion to `optics-gfx`'s
-//! packed premultiplied colour.
+//! Straight (non-premultiplied) 8-bit sRGB RGBA with conversion to
+//! `optics-gfx`'s packed straight-sRGB colour (Optics ADR-0211).
 
 /// A straight-alpha RGBA colour. `a == 255` is fully opaque.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,7 +31,7 @@ impl Rgba {
     }
 
     /// Perceptual luminance approximation, used to pick light/dark chrome.
-    pub fn luminance(self) -> u8 {
+    pub const fn luminance(self) -> u8 {
         let r = self.r as u32;
         let g = self.g as u32;
         let b = self.b as u32;
@@ -39,27 +39,18 @@ impl Rgba {
     }
 
     /// Is this a dark colour (luminance < 128)?
-    pub fn is_dark(self) -> bool {
+    pub const fn is_dark(self) -> bool {
         self.luminance() < 128
     }
 
-    /// Pack into an `optics_gfx` colour, premultiplied. `optics-gfx` blends
-    /// premultiplied SRC_OVER (`src + dst * (1 - src.a)`), so feeding a
-    /// straight-alpha colour straight through `optics_gfx::rgba` would be
-    /// treated as if it were already premultiplied — fine for opaque colours
-    /// but visibly wrong for any alpha < 255 (e.g. the selection tint).
+    /// Pack into an `optics_gfx` colour (`0xAARRGGBB`, straight sRGB with
+    /// linear alpha per Optics ADR-0211). Shaders and the CPU backend
+    /// premultiply in floating-point linear light on entry.
     pub fn to_packed(self) -> u32 {
-        if self.a == 255 {
-            return optics_gfx::rgba(self.r, self.g, self.b, self.a);
-        }
         if self.a == 0 {
             return 0;
         }
-        let af = self.a as u32;
-        let pr = ((self.r as u32 * af + 127) / 255) as u8;
-        let pg = ((self.g as u32 * af + 127) / 255) as u8;
-        let pb = ((self.b as u32 * af + 127) / 255) as u8;
-        optics_gfx::rgba(pr, pg, pb, self.a)
+        optics_gfx::rgba(self.r, self.g, self.b, self.a)
     }
 }
 
@@ -92,6 +83,12 @@ mod tests {
     fn transparent_is_zero() {
         let c = Rgba::hex(0xFFFFFF).with_alpha(0);
         assert_eq!(c.to_packed(), 0);
+    }
+
+    #[test]
+    fn translucent_preserves_straight_srgb_channels() {
+        let c = Rgba::new(0xB5, 0xD5, 0xFF, 180);
+        assert_eq!(c.to_packed(), optics_gfx::rgba(0xB5, 0xD5, 0xFF, 180));
     }
 
     #[test]

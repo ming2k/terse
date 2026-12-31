@@ -1,0 +1,21 @@
+[package]
+name = "magimark"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+repository = "https://github.com/ming2k/magimark"
+description = "A Christmas gift of inscribed knowledge: zero-dependency linear Markdown parser, lexical syntax highlighter, LaTeX math analyzer, and source-authoritative projection"
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+deprecated = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+dbg_macro = "deny"
