@@ -17,7 +17,7 @@ rust-version = "1.85"
 
 # Match Portico's exact Optics revision so Cargo unifies the native bindings.
 # Release builds link both frameworks statically. Local development overrides
-# both sources and link mode via .cargo/optics-local.toml.
+# both sources and link mode via .cargo/local.toml.example.
 [workspace.dependencies]
 portico-app = { git = "https://github.com/formastack/portico", rev = "adc7470f8cba3889870ae1369d39ebc4e64fc431", version = "=0.0.2", features = ["static"] }
 portico-window = { git = "https://github.com/formastack/portico", rev = "adc7470f8cba3889870ae1369d39ebc4e64fc431", version = "=0.0.2", features = ["static"] }

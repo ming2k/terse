@@ -1,12 +1,19 @@
 # Local Worktree
 
+Keep machine-specific paths in `.cargo/config.toml` in the linked
+worktree. The shared `.cargo/local.toml.example` is a setup template.
+When upgrading, preserve any edits to the old template in the ignored
+copy before pulling. Check `git check-ignore -v .cargo/config.toml`
+and review `git diff --cached -- .cargo Cargo.lock` before promoting changes
+to `main`.
+
 Use one repository with a primary checkout on `main` (`terse/`) and an adjacent linked checkout on `local` (`../terse-local/`). Both consume the same tracked dependency declarations. The `local` worktree alone overrides both graphics sources. Keep a separate Cargo target directory in each checkout.
 
 | Component | `main` (`terse/`) | `local` (`../terse-local/`) |
 | --- | --- | --- |
 | Rust bindings | Git revisions from `Cargo.lock` | `../forma/workspace/optics` and `../forma/workspace/portico-local` |
 | Native libraries | Verified static installation in `${XDG_CACHE_HOME:-$HOME/.cache}/terse/{optics,portico}` | Shared libraries from both build trees via `[env] OPTICS_DYNAMIC = "1"` + `-rpath` |
-| Cargo config | No graphics overrides (`.cargo/config.toml` absent) | Ignored copy of [the template](../../../.cargo/optics-local.toml) |
+| Cargo config | No graphics overrides (`.cargo/config.toml` absent) | Ignored copy of [the template](../../../.cargo/local.toml.example) |
 | `Cargo.lock` | Reviewed canonical release graph | Patched working copy, never staged |
 | `target/` | Primary worktree cache | Linked-worktree cache |
 
@@ -23,7 +30,7 @@ python3 -B scripts/dev.py doctor
 git worktree list
 ```
 
-Skip `git worktree add` when `../terse-local` already exists. `scripts/dev.py setup` enables `.githooks` per worktree via `extensions.worktreeConfig`. On `local`, it copies `.cargo/optics-local.toml` to `.cargo/config.toml` if missing, preserves an existing file, and refreshes the worktree-local `Cargo.lock`. On `main`, the graph must already be locked. Setup stops if a custom `core.hooksPath` is active; integrate `.githooks/pre-commit` manually before switching paths. Keep only one of `.cargo/config` or `.cargo/config.toml`.
+Skip `git worktree add` when `../terse-local` already exists. `scripts/dev.py setup` enables `.githooks` per worktree via `extensions.worktreeConfig`. On `local`, it copies `.cargo/local.toml.example` to `.cargo/config.toml` if missing, preserves an existing file, and refreshes the worktree-local `Cargo.lock`. On `main`, the graph must already be locked. Setup stops if a custom `core.hooksPath` is active; integrate `.githooks/pre-commit` manually before switching paths. Keep only one of `.cargo/config` or `.cargo/config.toml`.
 
 ## Daily Development
 
@@ -31,10 +38,10 @@ When schema or historical SQL paths are staged, the hook checks the proposed
 index against HEAD. Unstaged changes cannot repair a broken staged fixture.
 See the [persistence checks](../standards/persistence-guardrails.md) for how to add a format.
 
-Run `python3 -B scripts/dev.py doctor` for read-only graph verification. After changing a graphics binding or updating `.cargo/optics-local.toml`, compare it with the ignored local config and rerun setup explicitly:
+Run `python3 -B scripts/dev.py doctor` for read-only graph verification. After changing a graphics binding or updating `.cargo/local.toml.example`, compare it with the ignored local config and rerun setup explicitly:
 
 ```bash
-git diff --no-index .cargo/optics-local.toml .cargo/config.toml
+git diff --no-index .cargo/local.toml.example .cargo/config.toml
 python3 -B scripts/dev.py setup
 ```
 
@@ -120,7 +127,7 @@ Do not discard work or force-push as a routine synchronization step.
 
 ## Troubleshooting
 
-- **Partial patch, duplicate config, or stale native directory**: compare `.cargo/config.toml` against `.cargo/optics-local.toml` and check all five Optics and eight Portico crate paths.
+- **Partial patch, duplicate config, or stale native directory**: compare `.cargo/config.toml` against `.cargo/local.toml.example` and check all five Optics and eight Portico crate paths.
 - **Lockfile failure on `main`**: review `Cargo.toml` and `Cargo.lock`; do not run an unlocked build to silence it.
 - **Pre-commit hook refuses `Cargo.lock` on `local`**: unstage it with `git restore --staged -- Cargo.lock`. Canonical lockfile updates are committed only on `main`.
 - **Offline builds on `main`**: set `CARGO_NET_OFFLINE=true` to require both framework caches under `${XDG_CACHE_HOME:-$HOME/.cache}/terse/{optics,portico}` and existing Cargo dependencies.

@@ -29,7 +29,7 @@ def worktree(command, expected=None):
             )
         config = optics.cargo_config()
         if branch == "local" and not config.exists():
-            template = optics.ROOT / ".cargo/optics-local.toml"
+            template = optics.ROOT / ".cargo/local.toml.example"
             with config.open("xb") as output:
                 output.write(template.read_bytes())
     local = optics.local_checkout()

@@ -17,10 +17,10 @@ they persist in the workspace `settings` table (see the
 | `WAYLAND_DISPLAY` | e.g. `wayland-0` | inherited | The display portico-window opens on a Wayland session. |
 | `PORTICO_SOURCE_DIR`, `PORTICO_BUILD_DIR` | paths | unset | Select the local Portico checkout and its Meson build tree. |
 | `CARGO_TARGET_DIR` | a path | `target/` | Never point two worktrees at one value; the primary `main` and linked `local` worktrees must keep separate caches (see [Local Worktree](../guides/local-worktree.md)). |
-| `OPTICS_SOURCE_DIR` | a path | unset (installed Optics) | Points the `-sys` build scripts at a source checkout (set by `.cargo/optics-local.toml`, so it is relative to the workspace root). |
+| `OPTICS_SOURCE_DIR` | a path | unset (installed Optics) | Points the `-sys` build scripts at a source checkout (set by `.cargo/local.toml.example`, so it is relative to the workspace root). |
 | `OPTICS_BUILD_DIR` | a path | unset | Points the `-sys` build scripts at a Meson build tree instead of an installed prefix. |
 | `OPTICS_STATIC` | `1` / `0` / `true` / `false` | unset | Force static Optics and Portico archives. The `static` Cargo feature and `OPTICS_STATIC=1` are equivalent; falsy values fall back to the default probe. |
-| `OPTICS_DYNAMIC` | `1` / `0` / `true` / `false` | unset | Force shared Optics and Portico objects. `.cargo/optics-local.toml` sets it to `1`; the wrapper selects dynamic linkage on local and static linkage on main. See [link checks](../guides/local-worktree.md). |
+| `OPTICS_DYNAMIC` | `1` / `0` / `true` / `false` | unset | Force shared Optics and Portico objects. `.cargo/local.toml.example` sets it to `1`; the wrapper selects dynamic linkage on local and static linkage on main. See [link checks](../guides/local-worktree.md). |
 
 There is no `NO_COLOR` handling in this binary: `env_logger` writes plain
 `LEVEL prefix: message` lines with no ANSI styling to disable.

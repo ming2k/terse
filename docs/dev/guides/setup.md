@@ -49,13 +49,13 @@ Terse development splits into three modes:
 |---------|--------------------|-----------------|
 | Rust bindings | Locked Git sources (`features = ["static"]`) | `[patch]` entries for both checkouts |
 | Native linkage | Static Optics and Portico archives by default through the wrapper | Shared libraries from both Meson trees via `[env] OPTICS_DYNAMIC = "1"` + `-rpath` |
-| `.cargo/config.toml` | Absent | Ignored copy of `.cargo/optics-local.toml` |
+| `.cargo/config.toml` | Absent | Ignored copy of `.cargo/local.toml.example` |
 | `Cargo.lock` | Canonical and committed | Worktree-local and excluded from commits |
 | `target/` | Primary worktree cache | Linked-worktree cache |
 | Both framework checkouts required | No | Yes |
 
 The root `Cargo.toml` always records the canonical Git dependencies.
-`.cargo/optics-local.toml` is an explicit, opt-in development override so an
+`.cargo/local.toml.example` is an explicit, opt-in development override so an
 independent Terse checkout can use the released graphics libraries.
 
 ---

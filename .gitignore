@@ -4,3 +4,7 @@
 /.cargo/config
 __pycache__/
 *.pyc
+
+# Worktree-specific Cargo overrides
+/.cargo/local.toml
+/.cargo/optics-local.toml
